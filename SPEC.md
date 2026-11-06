@@ -24,31 +24,27 @@
 │   └── readme.md
 ```
 
-### 层级与缺省规则
+### 层级与缺省规则（1.5.8 起：parent 缺省由**结构**决定）
 
 | 元素 | 节点 | type | parent 缺省 |
 |---|---|---|---|
 | 文件夹（递归） | 文件夹节点 | **文件夹名** | 父文件夹 |
 | md 文件 | 文件节点 | 文件夹名 | 所在文件夹 |
-| `<node name="X">` 第一个 | 显式节点 | 文件夹名 | 文件节点 |
-| `<node name="X">` 其余 | 显式节点 | 文件夹名 | **文件内第一个 `<node>` 段的 name** |
-| `## 标题`（非节点文本） | 隐式节点 | 文件夹名 | 文件内第一个 `<node>` name，否则文件节点 |
+| `<node name="X">` 顶层平铺 | 显式节点 | 文件夹名 | **文件节点**（彼此并列兄弟） |
+| `<node name="X">` 嵌套写法 | 显式节点 | 文件夹名 | **外层 `<node>`**（栈顶） |
+| `## 标题`（非节点文本） | 隐式段节点 | 文件夹名 | **恒为文件节点**（1.5.7） |
 
-### 显式 `<node>` 语法
+- 段边界只认 `#` / `##`：`###` 及更深不建节点、也不切段，属于段正文。
+- 属性单双引号等价；`tid=` 是 `name=` 的别名；`title=` 另给显示名。
+- 缺 name（或 tid）的 `<node>` 整段按正文处理并报 warning；未闭合的 `<node>` / `<tscl>` 由解析器收尾兜底报 error。
 
-```html
-<node name="a" parent="b" type="c">
-  文本
-</node>
-```
+### 引用（1.1 起双语法 + 旧语法兼容）
 
-- `name` = 完整 TID（必需）；`parent` / `type` 可选（缺省规则如上）。
-- 允许单行：`<node name="fact:ver">20261003.0.0</node>`；允许嵌套（内层须单行闭合）。
-
-### 引用（transclusion）
-
-- `[[TID]]` 引用任意节点，read 时展开；环检测报错（含重复节点源行号）；悬空引用保留原文 + diag 报告。
-- 引用**文件/文件夹**节点时展开其整支子树（`##` 小节与子节全部内联，`[[文件TID]]` 不再丢小节）；引用**显式 `<node>`** 只展开该原子节点自身（同文件兄弟不连带展开——节点的 `kind` = folder/file/section/node 决定）。
+- `[[node="tid 或相对路径"]]` —— 渲染成 Markdown 链接，**不复制正文**。
+- `[[tscl="id"]]` —— 值嵌入：替换成 `<tscl id="…">…</tscl>` 的定义体；同一个 id 全库只能定义一次。
+- `[[旧TID]]` —— 旧语法，1.x 兼容（指向定义则展开、指向节点则出链接），diag 报 warning，2.0 移除。
+- 围栏（``` 与 ~~~，同一份 fence 状态机）与行内代码里的标记一律当示例：不解析、不计引用、改名不动。
+- 循环引用报错（含重复节点源行号）；悬空引用保留原文 + diag 报告。
 - 物理唯一、逻辑多态：文本只存在于 `.nodekb` 的 md 一处，投影出现在所有引用处。
 
 ## 3. TID 规范
@@ -78,10 +74,24 @@ webui [--host 127.0.0.1] [--port 8666]   # 只读本地 WebUI
 
 ## 5. MCP 通用化
 
-- 只配置一个 nodekb 本体 MCP（stdio），目标库通过 `kb`（注册名）选择。
-- 六工具：`kb_list` / `kb_read` / `kb_search` / `kb_diag` / `kb_vcs_init` / `kb_vcs_status`（无 edit——写文档 = 原生 write/edit）。
-- 注册表：`nodekb/kb_registry.json`（name → 技能目录），`kb register` 维护。
-- Agent 典型流程：`kb_list` → `kb_search(kb=库名, query)` → `kb_read(kb=库名, target=tid)`；**写 = 改 `.nodekb` 下 md**，下次读取自动快照（见 §7）。
+- 只配置一个 nodekb 本体 MCP（stdio），目标库通过 `kb`（注册名或路径）选择。
+- 十工具（与 Node 版 dsh-nodekb 1.5.19 插件逐字对齐）：
+  `kb_list` / `kb_read` / `kb_search` / `kb_diag` / `kb_backlinks` /
+  `kb_rename` / `kb_write` / `kb_init` / `kb_register` / `kb_vcs_status`。
+- `kb_read`：`mode`（subtree/node/toc/raw）+ `offset/limit` 行窗（两套坐标：本节点正文行 / 渲染行）+
+  `find`（只回命中行，整串没中按词退让）+ `depth`（toc 层数）+ `maxlen`（超限截断 + 续读 offset）。
+- `kb_diag` 三档（errors/warnings/advice）；`format="json"` 不抛异常，按 `exit_code` 分支。
+- `kb_write` 四 mode（append/replace/create/node）+ 四道静默损坏拦截，写后自检有 error 不快照。
+- `kb_rename` 同目录约束 + 三语法引用与 `tid=/name=/parent=` 属性重写 + 收尾自检。
+- `kb_init` 幂等铺骨架（README/entry/overview/lessons/todo/diag_ignore）+ git init；
+  `kb_register` 只登记已存在的库，写 `<cwd>/kb_registry.json`。
+- 注册表多源合并（先到先得）：包内 → `<cwd>/kb_registry.json` → `<cwd>/.nodekb/kb_registry.json`
+  → `~/.dsh/nodekb/registry.json`（只读兼容 DSH 插件登记）。
+- Agent 典型流程：读 = `kb_list` → `kb_search` → `kb_read`；写 = `kb_init` → `kb_write` → `kb_diag`。
+- **不移植**（DSH 宿主专属，理由存档）：notice.js（插件版本升级提醒——MCP 无版本契约）与
+  config.js（宿主 YAML 配置桥接——MCP 直接读文件注册表、advice 用默认阈值）。
+- 行为差异存档：Python 侧**每次解析后**都 autosnap（Node 只在写/改名后）——不影响「共用同一份库」的判据，
+  且 vcs 护栏（show-toplevel 比对 + 目录必须叫 .nodekb）已消除误提交父仓库的隐患。
 
 ## 6. WebUI（人类只读界面 · 树状图）
 

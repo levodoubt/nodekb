@@ -1,7 +1,10 @@
 """NodeKB 命令逻辑（md 即库，零持久化状态）。
 
-命令：read / search / diag / register / list / dump（edit 已删——修改 = 直接改 md）。
-库 = 技能目录下多个 type 目录（doc/git-history/todo/handover/自定义），实时解析。
+命令：read / search / diag / backlinks / write / rename / init / register / list / dump / vcs。
+库 = 技能目录下 `.nodekb/`，实时解析。
+
+本模块是语义层：返回值都是 (text | json, code)，工具层（mcp_server）与 CLI（__main__）
+只负责包装。读路径语义与 Node 版 dsh-nodekb/lib/engine/commands.js 逐条对齐。
 """
 
 from __future__ import annotations
@@ -12,39 +15,72 @@ import re
 from pathlib import Path
 from typing import Optional
 
+from . import advice as advice_mod
+from . import diag as diag_mod
 from . import mdlib, parse, render, vcs
+from .defs import collect_defs, format_def_read, refs_to_def
 
 # ---------------------------------------------------------------- 库注册表
 
+# 包内注册表（历史落点；含本机绝对路径，不进 git）
 REGISTRY_PATH = str(Path(__file__).resolve().parent.parent / "kb_registry.json")
+# 项目级注册表（kb_register 的写入落点，与 Node 版一致；随项目走）
+PROJECT_REGISTRY = "kb_registry.json"
+# DSH 插件的用户级注册表（只读兼容：让 Python MCP 能用 DSH 侧登记过的库）
+DSH_REGISTRY = str(Path.home() / ".dsh" / "nodekb" / "registry.json")
 
 
-def load_registry() -> dict:
-    if not os.path.isfile(REGISTRY_PATH):
+def _read_registry_file(path: str) -> dict:
+    if not os.path.isfile(path):
         return {}
     try:
-        with open(REGISTRY_PATH, encoding="utf-8") as f:
+        with open(path, encoding="utf-8") as f:
             data = json.load(f)
         return data.get("libraries", {}) if isinstance(data, dict) else {}
     except (json.JSONDecodeError, OSError):
         return {}
 
 
+def load_registry() -> dict:
+    """合并多源注册表（先到先得）：包内 → <cwd>/kb_registry.json →
+    <cwd>/.nodekb/kb_registry.json → ~/.dsh/nodekb/registry.json（只读兼容）。"""
+    merged: dict = {}
+    for path in (REGISTRY_PATH,
+                 os.path.join(os.getcwd(), PROJECT_REGISTRY),
+                 os.path.join(os.getcwd(), ".nodekb", PROJECT_REGISTRY),
+                 DSH_REGISTRY):
+        for name, info in _read_registry_file(path).items():
+            if name not in merged:
+                merged[name] = info
+    return merged
+
+
 def save_registry(reg: dict) -> None:
-    with open(REGISTRY_PATH, "w", encoding="utf-8") as f:
-        json.dump({"libraries": reg}, f, ensure_ascii=False, indent=2)
+    """写项目级注册表 <cwd>/kb_registry.json；cwd 不可写时回退包内注册表。"""
+    payload = json.dumps({"libraries": reg}, ensure_ascii=False, indent=2)
+    try:
+        target = os.path.join(os.getcwd(), PROJECT_REGISTRY)
+        with open(target, "w", encoding="utf-8") as f:
+            f.write(payload)
+    except OSError:
+        with open(REGISTRY_PATH, "w", encoding="utf-8") as f:
+            f.write(payload)
 
 
-def register_db(name: str, lib_dir: str) -> dict:
-    """注册一个库。技能目录下自动创建 .nodekb 作为库根，并自动初始化内嵌 git 仓库。"""
+def register_existing(lib_dir: str, name: Optional[str] = None, hidden: bool = False) -> dict:
+    """把**已存在**的库登记进项目注册表（只登记，不建库；建库走 kb_init）。"""
     base = Path(lib_dir).resolve()
     nodekb = base / ".nodekb"
-    nodekb.mkdir(parents=True, exist_ok=True)
-    vcs.init(str(nodekb))  # 版本控制：自动初始化（git 缺失时静默跳过）
+    if not nodekb.is_dir():
+        raise ValueError(f"{base} 下没有 .nodekb/（先 kb_init 建库，或确认传的是技能目录）")
     reg = load_registry()
-    reg[name] = {"path": str(base)}
+    key = name or base.name
+    entry = {"path": str(base)}
+    if hidden:
+        entry["hidden"] = True
+    reg[key] = entry
     save_registry(reg)
-    return reg[name]
+    return entry
 
 
 def unregister_db(name: str) -> None:
@@ -53,26 +89,41 @@ def unregister_db(name: str) -> None:
     save_registry(reg)
 
 
-def lib_dir_of(kb: Optional[str], lib: Optional[str]) -> str:
-    """定位库根：lib（技能目录或 .nodekb 路径）优先，否则注册表 kb 名。返回 .nodekb 目录。
+def _resolve_lib_path(p: Path) -> str:
+    """技能目录或 .nodekb 路径 → .nodekb 目录（登记表里直接写 .nodekb 路径也认）。"""
+    nodekb = p if p.name == ".nodekb" else p / ".nodekb"
+    return str(nodekb)
 
-    lib 传入技能目录或 .nodekb 路径均可；找不到时报错同时给出原参数，避免被拼接路径误导。
+
+def lib_dir_of(kb: Optional[str], lib: Optional[str]) -> str:
+    """定位库根：lib（技能目录或 .nodekb 路径）优先；kb 收**库名或路径**（单一定位参数）。
+
+    kb 像路径（含分隔符/绝对路径/以 .nodekb 结尾）就当路径用，否则查合并注册表。
+    找不到时报错同时给出原参数，避免被拼接路径误导。
     """
     if lib:
-        p = Path(lib)
-        nodekb = str(p if p.name == ".nodekb" else p / ".nodekb")
+        nodekb = _resolve_lib_path(Path(lib))
         if not os.path.isdir(nodekb):
             raise ValueError(f"库目录不存在: {nodekb}（你传入: {lib}）")
         return nodekb
     if kb:
+        looks_like_path = bool(re.search(r"[\\/]", kb)) or kb.endswith(".nodekb") or os.path.isabs(kb)
+        if looks_like_path:
+            nodekb = _resolve_lib_path(Path(kb))
+            if not os.path.isdir(nodekb):
+                raise ValueError(f"库目录不存在: {nodekb}（你传入: {kb}）")
+            return nodekb
         info = load_registry().get(kb) or {}
         if not info:
-            raise KeyError(f"未注册的库: {kb}（用 kb register <名称> <技能目录>）")
-        nodekb = str(Path(info["path"]) / ".nodekb")
+            raise KeyError(f"未注册的库: {kb}（用 kb register <名称> <技能目录> 或传 .nodekb 路径）")
+        nodekb = _resolve_lib_path(Path(info["path"]))
         if not os.path.isdir(nodekb):
             raise ValueError(f"库目录不存在: {nodekb}（注册表 {kb} 指向 {info.get('path')}）")
         return nodekb
-    raise ValueError("未指定库：用 --kb <注册名> 或 --lib <技能目录/.nodekb>")
+    raise ValueError("未指定库：用 kb <注册名 / .nodekb 路径> 或 --lib <技能目录>")
+
+
+_LAST_LIB_ROOT: Optional[str] = None  # load_library 记录最近库根：CLI/webui 包装层默认用它
 
 
 def load_library(
@@ -84,20 +135,25 @@ def load_library(
 
     解析成功后触发自动快照：若 .nodekb 已初始化内嵌 git 仓库且有变更则自动 commit。
     """
+    global _LAST_LIB_ROOT
     nodekb = lib_dir_of(kb, lib)
     nodes = mdlib.parse_library(nodekb, problems)
     vcs.maybe_autosnap(nodekb)
+    _LAST_LIB_ROOT = nodekb
     return nodes
 
 
 # ---------------------------------------------------------------- vcs
 
-def cmd_vcs(kb: Optional[str], lib: Optional[str], action: str, msg: Optional[str] = None) -> tuple[str, int]:
+def cmd_vcs(kb: Optional[str], lib: Optional[str], action: str, msg: Optional[str] = None,
+            count: int = 5) -> tuple[str, int]:
     nodekb = lib_dir_of(kb, lib)
     if action == "init":
         return vcs.init(nodekb), 0
     if action == "status":
         return json.dumps(vcs.status(nodekb), ensure_ascii=False, indent=2), 0
+    if action == "log":
+        return json.dumps(vcs.history(nodekb, count), ensure_ascii=False, indent=2), 0
     if action == "commit":
         return vcs.commit(nodekb, msg or "kb commit"), 0
     return f"未知 vcs 动作: {action}", 2
@@ -109,6 +165,153 @@ def cmd_vcs(kb: Optional[str], lib: Optional[str], action: str, msg: Optional[st
 DEFAULT_MAXLEN = 50000
 
 
+def clip_text(text: str, max_lines: int = 0, max_chars: int = 0) -> dict:
+    """把长文本裁到行边界内：先看字符上限，再看行数上限。
+
+    不静默丢内容——调用方必须把 take（已给到第几行）回给用户当续读坐标。
+    """
+    lines = text.split("\n")
+    take = len(lines)
+    chars = 0
+    for i, ln in enumerate(lines):
+        chars += len(ln) + 1
+        if max_chars and chars > max_chars:
+            take = i
+            break
+        if max_lines and i + 1 >= max_lines:
+            take = i + 1
+            break
+    take = max(0, min(take, len(lines)))
+    kept = "\n".join(lines[:take])
+    return {"text": kept, "take": take, "total": len(lines), "chars": len(kept),
+            "total_chars": len(text), "truncated": take < len(lines)}
+
+
+def make_ctx(nodes: dict, lib_root: Optional[str] = None, defs: Optional[dict] = None) -> dict:
+    """渲染上下文：有传入的 defs 就用（宿主侧会缓存），否则现扫一遍定义表。"""
+    if defs is None:
+        defs = collect_defs(nodes)[0]
+    return {"defs": defs, "lib_root": lib_root}
+
+
+def read(nodes: dict, target: str, opts: Optional[dict] = None) -> dict:
+    """读取语义层（对齐 Node cmdRead）：返回 {text, code, ...}。
+
+    opts: node/raw/toc（布尔位）、maxlen、offset、limit、find、depth、defs、lib_root。
+    1.5.9 起：
+    - offset/limit：mode=node 按「本节点正文行」开窗（1 起），头里有文件行号；
+      mode=subtree 按「渲染结果的第几行」开窗（坐标不同，头部会写明）。
+    - find：先给命中行（文件行号），再拿 offset 去读那一段。
+    - 超 maxlen 不再报错，改成截断 + 续读坐标。
+    """
+    opts = opts or {}
+    node_only = bool(opts.get("node"))
+    raw = bool(opts.get("raw"))
+    toc = bool(opts.get("toc"))
+    maxlen = int(opts.get("maxlen") or 0)
+    offset = int(opts.get("offset") or 0)
+    limit = int(opts.get("limit") or 0)
+    find = str(opts.get("find") or "").strip()
+    depth = opts.get("depth")
+    try:
+        tid = render.resolve_path(nodes, target)
+    except (ValueError, KeyError) as e:
+        return {"text": str(e), "code": 2}
+    if tid is None:
+        # 不是节点：再看是不是一个 tscl 定义 id（值的老家可能只是一句话）
+        defs = opts.get("defs") or collect_defs(nodes)[0]
+        defn = defs.get(target)
+        if defn:
+            return {"text": format_def_read(defn, refs_to_def(nodes, target, defn["ownerTid"])),
+                    "code": 0, "def": target}
+        cands = sorted(t for t in nodes if t.startswith(target) or t.startswith(target + ":"))[:10]
+        msg = f"未找到节点: {target}"
+        if cands:
+            msg += "；候选: " + "、".join(cands)
+        def_suffix = sorted(d for d in defs if target in d)[:5]
+        if def_suffix:
+            msg += "；同名 tscl 定义候选: " + "、".join(def_suffix)
+        return {"text": msg, "code": 2}
+    try:
+        if toc:
+            lines = render.toc_lines(nodes, tid, 0,
+                                     depth=int(depth) if depth is not None else None)
+            return {"text": "\n".join(lines), "code": 0}
+        if raw:
+            return {"text": json.dumps(render.node_info(nodes, tid), ensure_ascii=False, indent=2), "code": 0}
+        ctx = make_ctx(nodes, opts.get("lib_root"), opts.get("defs"))
+        node_obj = nodes[tid]
+
+        # find：只给命中行，不给正文（省得为了找一个词读整段）
+        if find:
+            found = find_with_fallback(nodes, tid, find, deep=not node_only,
+                                       max_=20, lib_root=ctx.get("lib_root"))
+            hits = found["hits"]
+            if not hits:
+                return {"text": f"未命中: {find}（{'本节点' if node_only else '本支'}）", "code": 1,
+                        "find": find, "hits": 0}
+            how = f"（整串没中，改成「每个词都要出现」的退让匹配：{found['used']}）" if found["loose"] else ""
+            head = (
+                f"找到 {len(hits)} 处（{'本节点' if node_only else '本支'}，最多列 20 处）{how}。"
+                f"行号是文件行号；mode=node 时把「节点正文第几行」当 offset，subtree 时按渲染行数。\n"
+            )
+            return {"text": head + format_find(found["used"], hits), "code": 0,
+                    "find": find, "hits": len(hits), "loose": found["loose"]}
+
+        if node_only:
+            win = render.render_node_window(nodes, tid, ctx, offset=offset or 1, limit=limit)
+            body = win["text"]
+            clipped = None
+            if maxlen and len(body) > maxlen:
+                clipped = clip_text(body, max_chars=maxlen)
+                body = clipped["text"]
+            file = re.sub(r"#L.*$", "", node_obj.get("source") or "")
+            windowed = offset > 1 or limit > 0 or clipped is not None or win["end"] < win["total"] or win["start"] > 1
+            text = body
+            if windowed:
+                loc = (f"[{file}#L{win['first']}-L{win['last']} · "
+                       f"本节点第 {win['start']}–{win['end']} 行 / 共 {win['total']} 行]")
+                text = f"{loc}\n\n{body}"
+                if clipped:
+                    text += (
+                        f"\n\n（已按 maxlen={maxlen} 截断：本窗口 {len(body)} 字符 / 共 {len(win['text'])} 字符；"
+                        f"继续用 offset={win['start'] + clipped['take']}）"
+                    )
+                elif win["end"] < win["total"]:
+                    text += f"\n\n（本节点后面还有 {win['total'] - win['end']} 行，继续用 offset={win['end'] + 1}）"
+            kids = [c for c in nodes.values() if c["parent_tid"] == tid]
+            if kids:
+                # 反直觉提示：带 ## 子节的页面只读 node 只回前言
+                text += f"\n\n（本节点含 {len(kids)} 个子节：正文在子节里；看结构用 toc 模式，看整支不要传 node）"
+            return {"text": text, "code": 0}
+
+        out = render.render_subtree(nodes, tid, 1, ctx)
+        all_lines = out.split("\n")
+        total = len(all_lines)
+        start = max(1, offset or 1)
+        want = limit if limit > 0 else total - start + 1
+        take_lines = max(0, min(want, total - start + 1))
+        body = "\n".join(all_lines[start - 1:start - 1 + take_lines])
+        clipped = None
+        if maxlen and len(body) > maxlen:
+            clipped = clip_text(body, max_chars=maxlen)
+            body = clipped["text"]
+        shown = clipped["take"] if clipped else take_lines
+        last = start + shown - 1
+        windowed = start > 1 or limit > 0 or clipped is not None
+        text = body
+        if windowed:
+            text = f"[整支第 {start}–{max(start, last)} 行 / 共 {total} 行]\n\n{body}"
+            nxt = last + 1
+            if nxt <= total:
+                text += f"\n\n（后面还有 {total - last} 行，继续用 offset={nxt}" + (f"，maxlen={maxlen}" if maxlen else "") + "）"
+        return {"text": text, "code": 0}
+    except render.TransclusionError as e:
+        return {"text": f"错误: {e}", "code": 2}
+    except (KeyError, OSError) as e:
+        return {"text": str(e), "code": 2}
+
+
 def cmd_read(
     nodes: dict[str, dict],
     target: str,
@@ -117,36 +320,17 @@ def cmd_read(
     as_json: bool = False,
     toc: bool = False,
     maxlen: int = 0,
+    **kw,
 ) -> tuple[str, int]:
-    try:
+    """CLI/WebUI 兼容包装：布尔位参 → read()；as_json 时套 {"tid","text"} 外壳。"""
+    opts = {"node": node, "raw": raw, "toc": toc, "maxlen": maxlen,
+            "lib_root": kw.pop("lib_root", _LAST_LIB_ROOT), **kw}
+    res = read(nodes, target, opts)
+    out, code = res["text"], res["code"]
+    if as_json and not raw and not toc and code == 0:
         tid = render.resolve_path(nodes, target)
-        if tid is None:
-            cands = sorted({t for t in nodes if t.startswith(target) or t.startswith(target + ":")})[:10]
-            msg = f"未找到节点: {target}"
-            if cands:
-                msg += "；候选: " + "、".join(cands)
-            return msg, 2
-        if toc:
-            out = "\n".join(render.toc_lines(nodes, tid))
-        elif raw:
-            out = json.dumps(render.node_info(nodes, tid), ensure_ascii=False, indent=2)
-        elif node:
-            out = render.render_node(nodes, tid)
-            kids = [c for c in nodes.values() if c["parent_tid"] == tid]
-            if kids:  # 反直觉提示：带 ## 子节的页面 --node 只回前言
-                out += f"\n\n（本节点含 {len(kids)} 个子节：正文在子节里；看结构用 --toc，看整支不传 --node）"
-        else:
-            out = render.render_subtree(nodes, tid)
-            if maxlen and len(out) > maxlen:  # 大小护栏：只对整支渲染生效
-                return (f"渲染超上限: {len(out)} 字符 > {maxlen}。"
-                        f"建议 --node 单节点或指定小节 tid；如确实需要整支，用 --maxlen 0 强制全量。"), 2
-        if as_json and not raw and not toc:
-            out = json.dumps({"tid": tid, "text": out}, ensure_ascii=False, indent=2)
-        return out, 0
-    except render.TransclusionError as e:
-        return f"错误: {e}", 2
-    except KeyError as e:
-        return str(e), 2
+        out = json.dumps({"tid": tid, "text": out}, ensure_ascii=False, indent=2)
+    return out, code
 
 
 # ---------------------------------------------------------------- search
@@ -157,14 +341,17 @@ _STOP_GRAMS = {
     "他们", "我们", "你们", "进行", "以及", "还是", "就是", "不是", "没有",
     "可以", "需要", "问题", "情况", "时候", "地方", "东西", "因为", "所以",
     "但是", "然后", "接着", "开始", "最后", "主要", "目前", "已经", "现在",
-    "等等", "如果", "那么", "就是", "不能", "不会", "应该", "可能",
+    "等等", "如果", "那么", "不能", "不会", "应该", "可能",
 }
+
+_QUERY_TOKEN_RE = re.compile(r"[\u4e00-\u9fff]+|[a-zA-Z0-9_.-]+")
+_INDEX_TOKEN_RE = re.compile(r"[\u4e00-\u9fff]+|[a-z0-9_]+")
 
 
 def _search_terms(query: str) -> list[str]:
     """query → 检索 term：非中文 token 原样；连续中文按 2-gram 拆分并过滤虚词。"""
     terms: list[str] = []
-    for tok in re.findall(r"[\u4e00-\u9fff]+|[a-zA-Z0-9_.-]+", query):
+    for tok in _QUERY_TOKEN_RE.findall(query):
         if re.fullmatch(r"[\u4e00-\u9fff]+", tok):
             if len(tok) <= 2:
                 if tok not in _STOP_GRAMS:
@@ -172,7 +359,7 @@ def _search_terms(query: str) -> list[str]:
                 continue
             seen: set[str] = set()
             for i in range(len(tok) - 1):
-                g = tok[i : i + 2]
+                g = tok[i: i + 2]
                 if g not in seen and g not in _STOP_GRAMS:
                     seen.add(g)
                     terms.append(g)
@@ -191,26 +378,109 @@ def _stable_tid(nodes: dict[str, dict], tid: str) -> str:
     return cur["tid"]
 
 
-def cmd_search(
-    nodes: dict[str, dict],
-    query: str,
-    type_: Optional[str] = None,
-    limit: int = 10,
-    as_json: bool = False,
-    offset: int = 0,
-    snippet: int = 240,
-) -> tuple[str, int]:
+def line_hits_of(node: dict, term: str, max_: int = 3) -> list[dict]:
+    """节点内的逐行命中：line = 源文件行号（node.lines 提供），content_line = 本节点正文第几行。"""
+    q = term.lower()
+    all_lines = [] if node["content"] == "" else node["content"].split("\n")
+    out = []
+    for i, ln in enumerate(all_lines):
+        if len(out) >= max_:
+            break
+        if q not in ln.lower():
+            continue
+        out.append({
+            "contentLine": i + 1,
+            "line": (node.get("lines") or [])[i] if i < len(node.get("lines") or []) else 0,
+            "text": ln.strip()[:160],
+        })
+    return out
+
+
+def _rel_file(source: str, lib_root: Optional[str]) -> str:
+    """绝对路径 → 库内相对路径（没有 lib_root 时原样返回，别造一个假的相对路径）。"""
+    abs_ = re.sub(r"#L.*$", "", str(source or ""))
+    if not lib_root or not abs_:
+        return abs_
+    try:
+        rel = os.path.relpath(abs_, lib_root)
+    except ValueError:
+        return abs_
+    return rel.replace(os.sep, "/") if rel and not rel.startswith("..") else abs_
+
+
+def find_lines(nodes: dict, tid: str, term: str, max_: int = 20, deep: bool = True,
+               lib_root: Optional[str] = None) -> list[dict]:
+    """在一个节点的子树里找逐行命中（deep=False 只看本节点）。
+
+    行号是「同一次解析快照内的临时坐标」（文件被改动后要重新解析），不写进文档引用。
+    """
+    tids = sorted(render.subtree_tids(nodes, tid)) if deep else [tid]
+    hits: list[dict] = []
+    for t in tids:
+        node = nodes.get(t)
+        if not node or not node["content"]:
+            continue
+        file = _rel_file(node.get("source"), lib_root)
+        for h in line_hits_of(node, term, max_ - len(hits)):
+            if len(hits) >= max_:
+                break
+            hits.append({"tid": t, "file": file, "title": node["title"], **h})
+        if len(hits) >= max_:
+            break
+    return hits
+
+
+def find_with_fallback(nodes: dict, tid: str, term: str, deep: bool = True, max_: int = 20,
+                       lib_root: Optional[str] = None) -> dict:
+    """kb_read find= 的唯一实现：先整串子串匹配，零命中时按词退让（每个词都要出现、不限顺序）。
+
+    返回 {hits, used, loose}；used 是实际用的检索词（退让时形如 `甲 + 乙`）。
+    """
+    raw = str(term or "").strip()
+    if not raw:
+        return {"hits": [], "used": raw, "loose": False}
+    hits = find_lines(nodes, tid, raw, max_=max_, deep=deep, lib_root=lib_root)
+    if hits:
+        return {"hits": hits, "used": raw, "loose": False}
+    # 退让：拆词后每个词都要出现。`Fresnel coefficient` 因此能找到 `Fresnel reflection coefficient`
+    raw_words = list(dict.fromkeys(w for w in re.split(r"[\s,，、;；]+", raw) if len(w) >= 2))
+    words = [w.lower() for w in raw_words]
+    if len(words) < 2:
+        return {"hits": [], "used": raw, "loose": False}
+    key = lambda h: f"{h['tid']}#{h['contentLine']}"  # noqa: E731
+    sets = [find_lines(nodes, tid, w, max_=400, deep=deep, lib_root=lib_root) for w in words]
+    if not all(sets):
+        return {"hits": [], "used": raw, "loose": False}
+    common = sets[0]
+    for s in sets[1:]:
+        keep = {key(h) for h in s}
+        common = [h for h in common if key(h) in keep]
+    if not common:
+        return {"hits": [], "used": raw, "loose": False}
+    return {"hits": common[:max_], "used": " + ".join(raw_words), "loose": True}
+
+
+def format_find(term: str, hits: list[dict]) -> str:
+    if not hits:
+        return f"没找到: {term}"
+    return "\n".join(f"{h['file']}#L{h['line']} · {h['tid']}   {h['text']}" for h in hits)
+
+
+def search(nodes: dict, query: str, type_: Optional[str] = None, limit: int = 10,
+           offset: int = 0, snippet: int = 240, defs: Optional[dict] = None,
+           lib_root: Optional[str] = None, lines: bool = False) -> dict:
+    """检索：2-gram 词面倒排 + 多词加权 + LIKE 兜底。返回 {total, count, offset, hits}。"""
     terms = _search_terms(query)
     idx: dict[str, set[str]] = {}
     for node in nodes.values():
         text = f"{node['title']}\n{node['content']}\n{node['tid']}".lower()
         grams: set[str] = set()
-        for tok in re.findall(r"[\u4e00-\u9fff]+|[a-z0-9_]+", text):
+        for tok in _INDEX_TOKEN_RE.findall(text):
             if tok.isascii():
                 grams.add(tok)
             else:
                 for i in range(len(tok) - 1):
-                    grams.add(tok[i : i + 2])
+                    grams.add(tok[i: i + 2])
         for g in grams:
             idx.setdefault(g, set()).add(node["tid"])
 
@@ -226,7 +496,7 @@ def cmd_search(
             if type_ and node["type"] != type_:
                 continue
             rows.append(node)
-    if not rows:  # LIKE 兜底
+    if not rows:  # LIKE 兜底：2-gram 未命中（生僻词/整句）时退回子串匹配
         for node in nodes.values():
             if type_ and node["type"] != type_:
                 continue
@@ -235,9 +505,10 @@ def cmd_search(
             rows.append(node)
     total = len(rows)
     hits = []
-    for node in rows[offset : offset + limit]:
+    for node in rows[offset: offset + limit]:
         try:
-            text = render.render_node(nodes, node["tid"])
+            # 片段也要走同一次渲染：[[tscl="x"]] 得嵌成它的值，否则搜到值还得再读一次定义
+            text = render.render_node(nodes, node["tid"], {"defs": defs or {}, "lib_root": lib_root})
         except render.TransclusionError:
             text = node["content"]
         idx0 = text.find(terms[0]) if terms else -1
@@ -245,217 +516,121 @@ def cmd_search(
             idx0 = 0
         stable = _stable_tid(nodes, node["tid"])
         half = max(40, snippet // 2)
-        hits.append({
+        hit = {
             # tid=稳定句柄（位置型段落上溯到文件/显式节点），ref=实际命中节点，positional 标记
             "tid": stable, "ref": node["tid"], "positional": bool(node.get("positional")),
             "type": node["type"], "title": node["title"],
             "source": node["source"],
-            "snippet": text[max(0, idx0 - half) : idx0 + half + 1],  # 保留换行/缩进，不再压平
-        })
+            "snippet": text[max(0, idx0 - half): idx0 + half + 1],  # 保留换行/缩进
+        }
+        # 可选的逐行命中（每个节点最多 3 条）：临时坐标，拿来喂 kb_read 的 offset
+        if lines:
+            hit["lines"] = line_hits_of(node, terms[0] or query, 3)
+        hits.append(hit)
+    return {"total": total, "count": len(hits), "offset": offset, "hits": hits}
+
+
+def format_search(query: str, result: dict) -> str:
+    """命中列表 → 紧凑文本（模型侧默认读这个）。"""
+    if not result["hits"]:
+        return f"无匹配: {query}"
+    out = []
+    for h in result["hits"]:
+        one = f"{h['tid']}  [{h['type']}] {h['title']}\n    …{h['snippet']}…"
+        if h.get("lines"):
+            file = re.sub(r"#L.*$", "", str(h.get("source") or ""))
+            one += "\n" + "\n".join(f"    {file}#L{l['line']}  {l['text']}" for l in h["lines"])
+        out.append(one)
+    return "\n".join(out)
+
+
+def cmd_search(
+    nodes: dict[str, dict],
+    query: str,
+    type_: Optional[str] = None,
+    limit: int = 10,
+    as_json: bool = False,
+    offset: int = 0,
+    snippet: int = 240,
+    lines: bool = False,
+) -> tuple[str, int]:
+    """CLI/WebUI 兼容包装。as_json 时回结构化 JSON（hit 里可选带 lines）。"""
+    result = search(nodes, query, type_=type_, limit=limit, offset=offset,
+                    snippet=snippet, lines=lines,
+                    defs=collect_defs(nodes)[0], lib_root=_LAST_LIB_ROOT)
     if as_json:
-        return json.dumps({"total": total, "count": len(hits), "offset": offset, "hits": hits},
-                          ensure_ascii=False, indent=2), 0
-    lines = [f"{h['tid']}  [{h['type']}] {h['title']}\n    …{h['snippet']}…" for h in hits]
-    return "\n".join(lines) if lines else f"无匹配: {query}", 1 if not hits else 0
+        return json.dumps(result, ensure_ascii=False, indent=2), 0
+    text = format_search(query, result)
+    return text, 0 if result["hits"] else 1
 
 
-# ---------------------------------------------------------------- diag
-
-_POSITIONAL_SEG = re.compile(r"^\d+(\.\d+)*$")
-_DUP_MIN_LEN = 40  # 视为漂移候选的文本块最短长度
-_DUP_NAV_ALNUM = 24  # 去掉链接/URL 后实义字符少于此值 → 导航/出处样板
-_IGNORE_FILE = "diag_ignore.json"  # 库根的本地豁免（不进代码）：{"blocks": ["正则"], "lines": ["正则"]}
-_URL_RE = re.compile(r"https?://\S+")
-_MD_LINK_RE = re.compile(r"\[([^\]]*)\]\([^)]*\)")
-_REF_RE = re.compile(r"\[\[[^\]]*\]\]")
-_ALNUM_RE = re.compile(r"[\w\u4e00-\u9fff]")
-_BULLET_RE = re.compile(r"^(?:[-*+]\s+|\d+[.)]\s+)")
-
-
-def _lib_root_of(nodes: dict[str, dict]) -> Optional[Path]:
-    """从节点 source 反查库根（.nodekb 目录），用于读本地豁免文件。"""
-    for n in nodes.values():
-        src = (n.get("source") or "").split("#")[0]
-        if not src:
-            continue
-        for parent in Path(src).parents:
-            if parent.name == ".nodekb":
-                return parent
-    return None
-
-
-def _compile_rules(items) -> list:
-    out = []
-    for item in items or []:
-        try:
-            out.append(re.compile(str(item)))
-        except re.error:
-            continue
-    return out
-
-
-def _load_ignore(lib_root: Optional[Path]) -> tuple[list, list]:
-    """读库根的 diag_ignore.json：{"blocks": [...], "lines": [...]}，两项都是正则列表。"""
-    if lib_root is None:
-        return [], []
-    path = lib_root / _IGNORE_FILE
-    if not path.is_file():
-        return [], []
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return [], []
-    if not isinstance(data, dict):
-        return [], []
-    return _compile_rules(data.get("blocks")), _compile_rules(data.get("lines"))
-
-
-def _norm(blk: str) -> str:
-    return " ".join(blk.split())
-
-
-def _is_boilerplate(blk: str) -> bool:
-    """样板判定：导航/出处注记、纯链接、URL、HTML 碎片、参数块。
-
-    这些块跨页面「重复」是设计使然（上级索引行、官方推荐参数原样搬运、模型卡同作者声明），
-    一旦当成漂移上报，健康检查就长期变红、随后被无视——比不检查更糟。
-    """
-    s = blk.strip()
-    if not s:
-        return True
-    lines = [ln.strip() for ln in s.splitlines() if ln.strip()]
-    # 引用块先剥掉「>」行（导航/出处注记），再看剩下是否还有实质内容
-    body = [ln for ln in lines if not ln.startswith(">")]
-    if not body:
-        return True  # 整块都是引用注记（上级索引 / 出处说明 / 例图指引），不是正文
-    core = body
-    first = core[0].lstrip("*_> ").strip()
-    if first.startswith("<"):
-        return True  # HTML 碎片
-    if _URL_RE.fullmatch(first):
-        return True  # 裸 URL 行
-    joined = "\n".join(core)
-    # 导航块里链接文本本身就是文件名，不能算「内容」：整段链接先剔除再计实义字符
-    stripped = _REF_RE.sub("", _MD_LINK_RE.sub("", _URL_RE.sub("", joined)))
-    if len(_ALNUM_RE.findall(stripped)) < _DUP_NAV_ALNUM:
-        return True  # 去掉链接后几乎没内容
-    if all(_BULLET_RE.match(ln) or ln.startswith("|") for ln in core) and not any(
-        c in joined for c in "。，"
-    ):
-        return True  # 整块都是列表项/表格行且无叙述句（参数块）
-    return False
-
-
-def _dup_blocks(nodes: dict[str, dict], ignore: list = ()) -> list[str]:
-    """内容漂移：物理重复的文本块（同一段文字出现在 2+ 节点，且不是转译引用 / 样板）。"""
-    by_block: dict[str, list[str]] = {}
-    for n in nodes.values():
-        for blk in re.split(r"\n\s*\n", n["content"]):
-            b = _norm(blk)
-            if len(b) < _DUP_MIN_LEN or _is_boilerplate(blk):
-                continue
-            if any(rx.search(b) for rx in ignore):
-                continue
-            by_block.setdefault(b, []).append(n["tid"])
-    out = []
-    for b, tids in by_block.items():
-        uniq = sorted(set(tids))
-        if len(uniq) >= 2:  # 跨节点漂移；单节点内部重复不报
-            out.append(f"内容重复（可能漂移）: {', '.join(uniq)} 共有块「{b[:60]}{'…' if len(b) > 60 else ''}」")
-    return out[:20]
-
-
-def _intra_dup_lines(nodes: dict[str, dict], ignore: list = ()) -> list[str]:
-    """节点内重复行：同一节点里 ≥40 字符的正文行出现 2+ 次（整段拷贝的漂移源）。
-
-    跳过代码围栏内行（copy-ready 块可有意重复）、表格行、纯符号行、样板行，避免误报。
-    """
-    out = []
-    for n in nodes.values():
-        counts: dict[str, int] = {}
-        fenced = False
-        for line in n["content"].splitlines():
-            s = line.strip()
-            if s.startswith("```"):
-                fenced = not fenced
-                continue
-            if fenced or s.startswith("|") or not s:
-                continue
-            if len(s) >= 40 and any(c.isalnum() for c in s):
-                if _is_boilerplate(s) or any(rx.search(s) for rx in ignore):
-                    continue
-                counts[s] = counts.get(s, 0) + 1
-        for s, c in counts.items():
-            if c >= 2:
-                out.append(f"节点内重复行: {n['tid']} 出现 {c} 次「{s[:60]}{'…' if len(s) > 60 else ''}」")
-                break  # 每节点只报 1 条，避免刷屏
-    return out[:20]
-
+# ---------------------------------------------------------------- diag（薄包装）
 
 def cmd_diag(
     nodes: dict[str, dict],
     problems: Optional[list] = None,
     strict: bool = False,
-    lib_root: Optional[Path] = None,
+    lib_root=None,
 ) -> tuple[str, int]:
-    """自检。
-
-    errors  = 真损坏（悬空/位置型引用、循环、孤儿、重复 TID）→ 退出码 2。
-    warnings = 疑似漂移（重复块 / 节点内重复行），默认不影响退出码；
-               需要零容忍时用 strict=True（CLI `--strict`）把它们也升为失败。
-    """
-    errors = list(problems or [])
-    for node in nodes.values():
-        for ref_tid in parse.extract_refs(node["content"]):
-            if ref_tid not in nodes:
-                errors.append(f"悬空引用: {node['tid']} → [[{ref_tid}]]")
-            elif len(ref_tid.split(":")) >= 3 and _POSITIONAL_SEG.match(ref_tid.split(":")[-1]):
-                # 位置型段落 TID（文件:序号）：插章节就漂移，禁止作为引用目标
-                errors.append(f"位置型 TID 引用（插章节会漂移）: {node['tid']} → [[{ref_tid}]]")
-    for tid in nodes:
-        try:
-            render.render_node(nodes, tid)
-        except render.TransclusionError as e:
-            errors.append(f"循环引用 @{tid}: {e}")
-    for node in nodes.values():
-        if node["parent_tid"] is not None and node["parent_tid"] not in nodes:
-            errors.append(f"孤儿节点: {node['tid']} (父 {node['parent_tid']} 不存在)")
-    _detect_tree_cycles(nodes, errors)
-
-    root = lib_root or _lib_root_of(nodes)
-    ignore_blocks, ignore_lines = _load_ignore(root)
-    warnings = _dup_blocks(nodes, ignore_blocks) + _intra_dup_lines(nodes, ignore_lines)
-
-    code = 2 if errors or (strict and warnings) else 0
-    report = {
-        "exit_code": code,
-        "errors": errors,
-        "warnings": warnings,
-        "node_count": len(nodes),
-        "types": _type_counts(nodes),
-    }
-    if not errors and not warnings:
-        report["status"] = "ok"
+    """自检（三档）。advice 现算并原样进 report——CLI 与工具层看到同一份建议。"""
+    defs, def_problems = collect_defs(nodes)
+    adv = advice_mod.compute_advice(nodes, defs, str(lib_root) if lib_root else diag_mod.lib_root_of(nodes))
+    report, code = diag_mod.diag(nodes, problems=problems, strict=strict, lib_root=lib_root,
+                                 defs=defs, advice=adv, def_problems=def_problems)
     return json.dumps(report, ensure_ascii=False, indent=2), code
 
 
-def _detect_tree_cycles(nodes: dict[str, dict], problems: list) -> None:
-    for tid in nodes:
-        cur = tid
-        seen: set[str] = set()
-        while cur is not None and cur in nodes:
-            if cur in seen:
-                problems.append(f"树环: {' -> '.join(list(seen) + [cur])}")
-                break
-            seen.add(cur)
-            cur = nodes[cur]["parent_tid"]
+# ---------------------------------------------------------------- backlinks
+
+def backlinks(nodes: dict, target: str, defs: Optional[dict] = None) -> dict:
+    """谁引用了 target（改前必看）：扫全库三种引用里 kind != tscl 且 id 精确等于它的。
+
+    target 也可以是一个 tscl 定义 id（回定义的被引列表）。返回 {target, count, backlinks[], text}。
+    """
+    defs = defs if defs is not None else collect_defs(nodes)[0]
+    tid = render.resolve_path(nodes, target)
+    if tid is None:
+        # 与 kb_read 同一口径：节点找不到时再看是不是 <tscl> 定义
+        defn = defs.get(target) or defs.get(re.sub(r"^tscl:", "", target))
+        if defn:
+            refs = refs_to_def(nodes, defn["id"], defn["ownerTid"])
+            outside = [r for r in refs if not r["self"]]
+            lines = [f"引用定义 <tscl id=\"{defn['id']}\"> 的位置：{len(outside)} 处（定义在 {defn['ownerTid']}）"]
+            for r in outside:
+                lines.append(f"- {r['tid']} · {r['title']}{'（旧语法）' if r['legacy'] else ''}  {r['source']}")
+            if not outside:
+                lines.append("（没有任何节点展开它）")
+            if len(refs) > len(outside):
+                lines.append(f"另有 {len(refs) - len(outside)} 处在定义所在节点内部（不计入）")
+            return {
+                "target": defn["id"], "kind": "def", "count": len(outside), "backlinks": outside,
+                "text": "\n".join(lines),
+            }
+        raise KeyError(f"未找到节点或定义: {target}")
+    rows = []
+    for node in nodes.values():
+        if node["tid"] == tid:
+            continue
+        if any(r["kind"] != "tscl" and r["id"] == tid
+               for r in parse.extract_refs_struct(node.get("content") or "")):
+            rows.append({"tid": node["tid"], "title": node["title"], "type": node["type"], "source": node["source"]})
+    lines = [f"引用 {tid} 的节点：{len(rows)} 个"]
+    for r in rows:
+        lines.append(f"- {r['tid']} [{r['type']}] {r['title']}  {r['source']}")
+    if not rows:
+        lines.append("（没有任何节点引用它）")
+    return {"target": tid, "count": len(rows), "backlinks": rows, "text": "\n".join(lines)}
 
 
-def _type_counts(nodes: dict[str, dict]) -> dict[str, int]:
-    counts: dict[str, int] = {}
-    for n in nodes.values():
-        counts[n["type"]] = counts.get(n["type"], 0) + 1
-    return dict(sorted(counts.items()))
+def cmd_backlinks(nodes: dict[str, dict], target: str, as_json: bool = False) -> tuple[str, int]:
+    try:
+        result = backlinks(nodes, target)
+    except KeyError as e:
+        return str(e), 2
+    if as_json:
+        payload = {k: v for k, v in result.items() if k != "text"}
+        return json.dumps(payload, ensure_ascii=False, indent=2), 0
+    return result["text"], 0
 
 
 # ---------------------------------------------------------------- dump

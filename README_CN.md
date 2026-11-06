@@ -1,6 +1,6 @@
 # NodeKB —— Markdown 即库的节点化知识库
 
-**Markdown 文件就是资料库。** NodeKB 把一个 Markdown 目录解析成可寻址的节点图：没有数据库、没有同步步骤、没有第二份状态。它向 Agent（MCP）与人类（CLI + 零依赖本地 WebUI）提供 `read / search / diag` 三个接口。
+**Markdown 文件就是资料库。** NodeKB 把一个 Markdown 目录解析成可寻址的节点图：没有数据库、没有同步步骤、没有第二份状态。它向 Agent（MCP）与人类（CLI + 零依赖本地 WebUI）提供读、写、检索、自检的完整工具面，与 Node 版插件 [project-node-memory](../dsh-nodekb/)（DSH 插件 v1.5.19）共用同一份 `.nodekb` 库、同一套语义。
 
 [English](README.md)
 
@@ -10,14 +10,15 @@
 
 当项目记忆超过单文件容量后，Agent 为了找一个值往往要整篇读入，而同一个值被多处拷贝后又必然漂移。NodeKB 让文本只存在于 Markdown 中，为每个文本块分配稳定地址（`TID`），并在需要时展开引用：
 
-- **读取量有上限** —— 读一个节点、一支子树或一个小节，而不是一篇 200 KB 文档。
-- **单一真源** —— 一个事实只存在于一个节点，其它页面用 `[[TID]]` 转译。
-- **结构可验证** —— `diag` 在悬空引用、循环、重复 ID、内容漂移变成事故前就报出来。
+- **读取量有上限** —— 读一个节点、一支子树或一个小节，而不是一篇 200 KB 文档；超长内容自动截断并给续读坐标。
+- **单一真源** —— 一个事实只定义一次（`<tscl>` 定义），其它页面用 `[[tscl="…"]]` 引用；结构用 `[[node="…"]]` 指过去，不复制正文。
+- **结构可验证** —— `diag` 三档自检（errors / warnings / advice）在悬空引用、循环、重复 ID、内容漂移变成事故前就报出来。
+- **写入有护栏** —— `kb_write` 写前校验 TID 与标签规范（四道静默损坏拦截），写后立刻自检并自动快照。
 
 ## 设计基线
 
 - **库根 = 技能目录下的 `.nodekb/`**，递归解析其内全部 Markdown——任意目录结构与自定义类型天然支持。
-- **写 = 直接改 Markdown**；没有 `edit` 命令，历史交给内嵌 git。
+- **写走工具**：`kb_init` 建骨架 → `kb_write`（append / replace / create / node 四种模式）→ `kb_diag`；直接改 Markdown 也可以，下一次读取即生效，但不会被校验。
 - **所有文本皆节点**：显式 `<node>` 块与隐式 `##` 小节都是一等公民。
 - **零第三方依赖**（仅用 `http.server`、`subprocess`、`re`、`json`）。
 
@@ -29,23 +30,36 @@
 ## 快速开始
 
 ```bash
-# 注册库（自动创建 <技能目录>/.nodekb 并初始化内嵌 git）
-python -m kb register mykb /path/to/skill-dir
+# 建库（幂等铺设 doc/ lessons/ todo/ index/entry.md + 落位约定，自动 git init）
+python -m kb init /path/to/skill-dir/.nodekb
 
-# 读整支 / 单节点 / 目录视图 / 元信息
+# 登记已存在的库（写入 <cwd>/kb_registry.json；不建库）
+python -m kb register /path/to/skill-dir mykb
+
+# 读整支 / 单节点 / 目录视图 / 元信息 / 行窗 / 找词
 python -m kb read root            --kb mykb
 python -m kb read index:entry     --kb mykb --node
 python -m kb read doc             --kb mykb --toc
 python -m kb read fact:modid      --kb mykb --raw
+python -m kb read doc:01          --kb mykb --offset 3 --limit 20
+python -m kb read doc:01          --kb mykb --find "关键词"
+
+# 写（四种模式；写前校验、写后自检 + 自动快照）
+python -m kb write lessons/003.md --content "…" --kb mykb
+python -m kb write fact:abi       --content "…" --mode node --kb mykb
 
 # 检索（中文自然语言可用，2-gram 倒排）
 python -m kb search "代理端口"     --kb mykb --json
 
-# 自检
+# 反查谁引用了它（改前必看）/ 改名（全库引用一起搬）
+python -m kb backlinks fact:abi   --kb mykb
+python -m kb rename doc:01 02-新名 --kb mykb
+
+# 自检（errors / warnings / advice 三档）
 python -m kb diag                 --kb mykb
 ```
 
-任何 `--kb <名称>` 的位置都可以换成 `--lib <技能目录 | .nodekb>`，用于一次性读取。
+任何 `--kb <名称>` 的位置都可以换成库路径（技能目录或 `.nodekb`），用于一次性读取。
 
 ## 节点模型
 
@@ -59,26 +73,39 @@ python -m kb diag                 --kb mykb
 └── ModelInfo/               ← 自定义文件夹 → type=modelinfo
 ```
 
-**缺省规则**：`type` 缺省 = 所在文件夹名；`parent` 缺省 = 文件内第一个 `<node>`，否则文件节点。小节 ID 优先取显式编号（`## 3.1` → `:3.1`），否则用序号。
+**缺省规则**：`type` 缺省 = 所在文件夹名；**`parent` 缺省由结构决定**——顶层平铺的显式 `<node>` 并列挂**文件节点**，写进另一个 `<node>` 里的挂外层节点，`##` 小节**恒挂文件节点**。属性单双引号等价，`tid=` 是 `name=` 的别名，`title=` 另给显示名。小节 ID 优先取显式编号（`## 3.1` → `:3.1`），否则用序号；`###` 及更深不建节点。
 
-**转译**：渲染时 `[[TID]]` 就地展开。引用**文件/文件夹**展开整支子树；引用显式 `<node>` 只展开该原子节点。循环引用报错并带源位置；悬空引用保留原文并由 `diag` 报告。
+**三种引用（1.1 起双语法 + 旧语法兼容）**：
+
+- `[[node="tid 或相对路径"]]` —— 渲染成一个链接，**不展开**（内容不复制）。
+- `[[tscl="id"]]` —— 值嵌入：替换成 `<tscl id="…">…</tscl>` 的定义体；同一个 id 全库只能定义一次。
+- `[[旧TID]]` —— 旧语法，1.x 兼容（指向定义则展开、指向节点则出链接），`diag` 报 warning 提示迁移，2.0 移除。
+
+围栏与行内代码里的标记一律当示例：不解析、不计引用、改名不动。循环引用报错并带源位置；悬空引用保留原文并由 `diag` 报告。
 
 ## 命令
 
 ```
-read   <tid> [--node] [--toc] [--raw] [--json] [--maxlen N] [--kb NAME | --lib PATH]
-search <query> [--type T] [--limit N] [--offset N] [--snippet N] [--json] [--kb …]
-diag   [--strict] [--kb …]
-dump   --out <dir> [--kb …]
-register <name> <skill-dir>
-list   [--json]
-vcs    init|status|commit [--msg TEXT] [--kb …]
-webui  [--host 127.0.0.1] [--port 8666]
+read      <tid> [--node] [--toc] [--raw] [--json] [--maxlen N] [--offset N] [--limit N]
+          [--find TERM] [--depth N] [--kb NAME | --lib PATH]
+search    <query> [--type T] [--limit N] [--offset N] [--snippet N] [--lines] [--json] [--kb …]
+diag      [--strict] [--kb …]
+backlinks <tid> [--json] [--kb …]
+write     <target> --content TEXT|--content-file F [--mode append|replace|create|node] [--kb …]
+rename    <target> <new_name> [--dry-run] [--json] [--kb …]
+init      [<dir>] [--parts doc,index]                # 建库骨架（幂等）
+register  <skill-dir> [<name>]                       # 只登记（写 <cwd>/kb_registry.json）
+dump      --out <dir> [--kb …]
+list      [--json]
+vcs       init|status|log|commit [--msg TEXT] [--count N] [--kb …]
+webui     [--host 127.0.0.1] [--port 8666]
 ```
 
-- **read** —— 默认渲染整支并展开引用。`--maxlen`（默认 50000）防止一次读爆 Agent 上下文；`0` 表示不限。
-- **search** —— 实时 2-gram 倒排 + 多词加权 + LIKE 兜底。命中返回**稳定 `tid`**（位置型小节 ID 自动上溯到文件/锚点节点）、实际命中 `ref`、`positional` 标记，以及**保留换行与缩进**的片段。
-- **diag** —— 结构错误（悬空/位置型引用、循环、孤儿、重复 ID）以退出码 2 失败；漂移警告（跨节点重复块、节点内重复行）单独列出，仅 `--strict` 时失败。导航行、纯链接块、参数列表等样板内容自动忽略；单库豁免写在 `.nodekb/diag_ignore.json`。
+- **read** —— 默认渲染整支。`--maxlen`（默认 50000）超限**不再报错**，截断到行边界并给 `offset=` 续读坐标；`--offset/--limit` 分窗读（`--node` 按本节点正文行、整支按渲染行，头部写明两套坐标）；`--find` 只回命中行（整串没中按词退让）；`--toc` 默认展开两层。target 也可以是 `<tscl>` 定义 id（回定义体与被引列表）。
+- **write** —— 四道静默损坏拦截：CRLF 归一、`<node>`/`<tscl>` 标签成对且独占一行、路径必须小写 `.md` 且无点开头段、段写入幂等；`mode=node` 的标题规则（首行同级可换、同标题剥掉、更深拒绝）。写后自检有 error 不进快照。
+- **rename** —— 只能同目录文件名；`[[node=]]`/`[[tscl=]]`/旧引用与 `tid=`/`name=`/`parent=` 属性一起重写；slug 撞名拒绝；只改大小写走中转名；写前重读校验，别人刚改过的文件跳过。
+- **search** —— 实时 2-gram 倒排 + 多词加权 + LIKE 兜底。命中返回**稳定 `tid`**（位置型小节 ID 自动上溯到文件/锚点节点）、实际命中 `ref`、`positional` 标记、`--lines` 行级命中，以及**保留换行与缩进**的片段（片段已渲染：`[[tscl=]]` 嵌成值）。
+- **diag** —— 三档：**errors**（悬空引用、悬空/重复/冲突的 tscl 定义、循环、孤儿、树环、未闭合标签）以退出码 2 失败；**warnings**（旧语法迁移提示、位置型引用、跨节点重复块、节点内重复行、tidref 散文 TID 核对、rules.json 违规）默认只报，仅 `--strict` 时失败；**advice**（碎片文件、重复字面值、缺入口、缺 H1、超长小节、示例误写成定义）不影响退出码。导航行、纯链接块、参数列表等样板自动忽略；单库豁免写在 `.nodekb/diag_ignore.json`（`blocks` / `lines` / `tids` / `warnings` / `advice` 五组）。
 
 ## MCP（Agent 接入）
 
@@ -96,16 +123,20 @@ webui  [--host 127.0.0.1] [--port 8666]
 }
 ```
 
-工具：`kb_list`、`kb_read`、`kb_search`、`kb_diag`、`kb_vcs_init`、`kb_vcs_status`。没有写工具——修改文档用 Agent 原生文件工具，下一次读取即生效。
+工具（10 个，与 Node 版插件逐字对齐；`kb` 参数同时收库名与路径）：`kb_list`、`kb_read`（`mode` / `offset` / `limit` / `find` / `depth` / `maxlen`，超限截断 + 续读坐标）、`kb_search`（`lines` 行级命中）、`kb_diag`（三档，`format="json"` 不抛异常）、`kb_backlinks`、`kb_write`（四模式 + 四道拦截 + 写后自检）、`kb_rename`（引用重写 + 收尾自检）、`kb_init`（幂等骨架）、`kb_register`（只登记）、`kb_vcs_status`。
 
-典型流程：`kb_list` → `kb_search(kb=…, query=…)` → `kb_read(kb=…, target=…)`。
+典型流程：`kb_list` → `kb_search(kb=…, query=…)` → `kb_read(kb=…, target=…)`；沉淀知识走 `kb_init` → `kb_write` → `kb_diag`。
+
+注册表读取顺序（先到先得）：包内 `kb_registry.json` → `<cwd>/kb_registry.json` → `<cwd>/.nodekb/kb_registry.json` → `~/.dsh/nodekb/registry.json`（只读兼容 DSH 插件登记）。`kb_register` 写 `<cwd>/kb_registry.json`，建议随项目提交；**注意包内注册表含本机绝对路径，不要提交**。
 
 ## 内嵌版本控制
 
 - 仓库根就是 `.nodekb/` 目录本身——只版本化知识，不碰外层技能目录。
-- `kb register` 自动初始化；既有库执行一次 `kb vcs init`。
-- **自动快照**：每次解析（read/search/diag/WebUI）后若有变更就提交为 `autosnap: N 处变更`，无需手动 git。
-- `kb vcs status` 查看最近提交与待提交变更；`kb vcs commit --msg …` 记录有意义的提交信息。
+- `kb_init` 自动初始化；既有库执行一次 `kb vcs init`。
+- **自动快照**：每次解析（read/search/diag/WebUI）后若有变更就提交为 `autosnap: N 处变更`，无需手动 git；写入/改名成功后由调用层再快照一次并写进回执。
+- **护栏**：`is_repo` 用 `--show-toplevel` 与库目录自身比对（不会误命中父仓库）；且只有目录本身叫 `.nodekb` 才允许自动快照/init——防止把项目仓库当知识库。
+- 写后自检有 error 时不快照（坏状态不进历史），修好后的下一次写入一并提交。
+- `kb vcs status` 查看最近提交与待提交变更；`kb vcs log` 看最近 N 条；`kb vcs commit --msg …` 记录有意义的提交信息。
 - git 缺失或目录不是仓库时全部静默跳过。
 
 ## WebUI
@@ -132,14 +163,25 @@ nodekb/
 ├── README.md / README_CN.md / SPEC.md
 ├── kb/
 │   ├── __main__.py     CLI 入口
-│   ├── mdlib.py        解析层（.nodekb 递归 → 节点树）
-│   ├── render.py       渲染（转译 / toc / raw）
-│   ├── commands.py     read / search / diag / register / list / dump
-│   ├── mcp_server.py   MCP server（stdio，零依赖）
+│   ├── parse.py        语法层（三语法引用 / 围栏状态机 / 属性解析）
+│   ├── mdlib.py        解析层（.nodekb 递归 → 节点树 + 行号表）
+│   ├── defs.py         全库 <tscl> 定义表
+│   ├── render.py       渲染（链接 vs 值嵌入 / 行窗 / toc / raw）
+│   ├── search 逻辑     commands.py 内（2-gram 倒排 + find 退让）
+│   ├── diag.py         三档自检（errors / warnings / advice）
+│   ├── advice.py       「还能更省」的改进建议
+│   ├── tidref.py       散文 TID 文本核对
+│   ├── rules.py        .nodekb/rules.json 库规矩检查
+│   ├── write.py        写路径（四 mode + 四道拦截）
+│   ├── rename.py       改名 + 全库引用重写
+│   ├── scaffold.py     kb_init 骨架
+│   ├── commands.py     读 / 检索 / 注册表 / backlinks / dump
+│   ├── mcp_server.py   MCP server（stdio，零依赖，10 工具）
 │   ├── webui.py        只读 WebUI（http.server，零依赖）
-│   └── vcs.py          内嵌 git 自动快照
+│   └── vcs.py          内嵌 git 自动快照 + 护栏
 ├── run_mcp.py          独立 MCP 入口（不依赖 PYTHONPATH/cwd）
-└── tests/test_core.py  36 项回归测试
+├── tests/test_core.py  71 项回归测试
+└── tests/parity_py.py  与 Node 版 CLI 的反向对拍
 ```
 
 ## 测试

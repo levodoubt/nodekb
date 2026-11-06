@@ -1,16 +1,19 @@
 """NodeKB CLI 入口：python -m kb <命令>。
 
-命令：read / search / diag / register / list / dump（edit 已删——修改 = 直接改 md）。
-库 = 技能目录下的 type 目录，实时解析，无持久化状态。
+命令：read / search / diag / backlinks / write / rename / init / register / list / dump / vcs。
+库 = 技能目录下 `.nodekb/`，实时解析，无持久化状态。
+与 Node 版 bin/nodekb.mjs 同一套引擎语义，可用于对拍。
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import sys
+from pathlib import Path
 from typing import Optional
 
-from . import commands
+from . import commands, defs as defs_mod, write as write_mod, rename as rename_mod, scaffold as scaffold_mod
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -25,8 +28,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--raw", action="store_true", help="节点元信息（含 source 行号）")
     p.add_argument("--json", action="store_true")
     p.add_argument("--maxlen", type=int, default=commands.DEFAULT_MAXLEN,
-                   help="整支渲染字符上限（0=不限；超限报错并提示缩小范围）")
-    p.add_argument("--kb", default=None, help="库注册名（kb list 查看）")
+                   help="整支渲染字符上限（0=不限；超限截断并给续读 offset）")
+    p.add_argument("--offset", type=int, default=0, help="从第几行开始（1 起；node=本节点正文行，整支=渲染行）")
+    p.add_argument("--limit", type=int, default=0, help="最多返回多少行")
+    p.add_argument("--find", default="", help="只回命中行（文件行号），整串没中按词退让")
+    p.add_argument("--depth", type=int, default=None, help="--toc 展开层数（默认 2）")
+    p.add_argument("--kb", default=None, help="库注册名或 .nodekb 路径（kb list 查看）")
     p.add_argument("--lib", default=None, help="技能目录或 .nodekb 路径")
 
     p = sub.add_parser("search", help="全文 / TID / 标题检索（中文自然语言可用）")
@@ -35,18 +42,45 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--limit", type=int, default=10)
     p.add_argument("--offset", type=int, default=0, help="跳过前 N 条命中（配合 limit 分页续读）")
     p.add_argument("--snippet", type=int, default=240, help="片段窗口字符数（保留换行/缩进）")
+    p.add_argument("--lines", action="store_true", help="每个命中节点再给最多 3 条行级命中")
     p.add_argument("--json", action="store_true")
     p.add_argument("--kb", default=None)
     p.add_argument("--lib", default=None)
 
-    p = sub.add_parser("diag", help="自检：悬空/循环引用、树完整性、类型清单（漂移默认只报警告）")
-    p.add_argument("--strict", action="store_true", help="严格模式：重复块/重复行也视为失败")
+    p = sub.add_parser("diag", help="自检：errors（真损坏）/ warnings（疑似漂移）/ advice（建议）三档")
+    p.add_argument("--strict", action="store_true", help="严格模式：warnings 也视为失败")
     p.add_argument("--kb", default=None)
     p.add_argument("--lib", default=None)
 
-    p = sub.add_parser("register", help="注册一个库（name → 技能目录；自动创建 .nodekb 库根）")
-    p.add_argument("name")
-    p.add_argument("lib_dir", help="技能目录，如 /path/to/skill-dir（其下需有或自动创建 .nodekb）")
+    p = sub.add_parser("backlinks", help="反查：谁引用了这个 TID / <tscl> 定义")
+    p.add_argument("target")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--kb", default=None)
+    p.add_argument("--lib", default=None)
+
+    p = sub.add_parser("write", help="写库（带校验）：append / replace / create / node 四种模式")
+    p.add_argument("target", help="库内相对路径（不带 .md 时自动补）或节点 TID")
+    p.add_argument("--content", required=True, help="要写入的内容（或用 --content-file）")
+    p.add_argument("--content-file", default=None, help="从文件读 content（- 表示 stdin）")
+    p.add_argument("--mode", default="", choices=["", "append", "replace", "create", "node"])
+    p.add_argument("--kb", default=None)
+    p.add_argument("--lib", default=None)
+
+    p = sub.add_parser("rename", help="重命名文件节点并改写全库引用")
+    p.add_argument("target", help="文件节点 TID 或相对路径")
+    p.add_argument("new_name", help="新文件名（.md 可省略，只能同目录）")
+    p.add_argument("--dry-run", action="store_true", help="只报会改哪些引用，不动文件")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--kb", default=None)
+    p.add_argument("--lib", default=None)
+
+    p = sub.add_parser("init", help="建 .nodekb 骨架（幂等）：doc/ lessons/ todo/ index/entry.md + 落位约定")
+    p.add_argument("dir", nargs="?", default=".nodekb", help="库目录本身（默认 .nodekb）")
+    p.add_argument("--parts", default=None, help="逗号分隔的目录组（如 doc,index）")
+
+    p = sub.add_parser("register", help="把已存在的库登记进项目 kb_registry.json（不建库；建库用 init）")
+    p.add_argument("lib_dir", help="技能目录（其下需已有 .nodekb）")
+    p.add_argument("name", nargs="?", default=None, help="库名，缺省取目录名")
 
     p = sub.add_parser("list", help="列出已注册的库")
     p.add_argument("--json", action="store_true")
@@ -60,9 +94,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8666)
 
-    p = sub.add_parser("vcs", help="版本控制（.nodekb 内嵌 git）：init / status / commit")
-    p.add_argument("action", choices=["init", "status", "commit"])
+    p = sub.add_parser("vcs", help="版本控制（.nodekb 内嵌 git）：init / status / log / commit")
+    p.add_argument("action", choices=["init", "status", "log", "commit"])
     p.add_argument("--msg", default=None, help="commit 的提交信息（缺省 kb commit）")
+    p.add_argument("--count", type=int, default=5, help="log 条数")
     p.add_argument("--kb", default=None)
     p.add_argument("--lib", default=None)
 
@@ -71,6 +106,14 @@ def build_parser() -> argparse.ArgumentParser:
 
 def _load(args, problems: Optional[list] = None) -> dict:
     return commands.load_library(getattr(args, "kb", None), getattr(args, "lib", None), problems)
+
+
+def _read_content(args) -> str:
+    if args.content_file:
+        if args.content_file == "-":
+            return sys.stdin.read()
+        return Path(args.content_file).read_text(encoding="utf-8")
+    return args.content
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -82,9 +125,31 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         if args.command == "register":
-            entry = commands.register_db(args.name, args.lib_dir)
-            print(f"已注册: {args.name} -> {entry['path']}")
-            print(f"库根: {entry['path']}\\.nodekb")
+            entry = commands.register_existing(args.lib_dir, args.name)
+            name = args.name or Path(args.lib_dir).resolve().name
+            print(f"已登记: {name} -> {entry['path']}")
+            print(f"写入: {Path.cwd() / 'kb_registry.json'}")
+            return 0
+        if args.command == "init":
+            target = Path(args.dir).resolve()
+            if scaffold_mod.looks_like_existing_project(str(target)):
+                print("kb_init 的 dir 是**库目录本身**（通常就是 `.nodekb`），不是它的上级目录。\n"
+                      f"你传的 {target} 里已经有 README.md 或 doc/ 之类的目录了。", file=sys.stderr)
+                return 2
+            if target.name != ".nodekb":
+                print(f"kb_init 的 dir 目录名应叫 .nodekb（你传的: {target}）", file=sys.stderr)
+                return 2
+            parts = [p for p in (args.parts or "").split(",") if p] or None
+            res = scaffold_mod.scaffold(str(target), parts)
+            from . import vcs
+            git_msg = vcs.init(res["nodekb"])
+            print(f"库目录: {res['nodekb']}")
+            print(f"版本控制: {git_msg}")
+            print(f"新建 {len(res['created'])} 个文件" + (":" if res["created"] else "（骨架已存在）"))
+            for f in res["created"]:
+                print(f"  + {f}")
+            for f in res["skipped"]:
+                print(f"  跳过（已存在）: {f}")
             return 0
         if args.command == "list":
             reg = commands.load_registry()
@@ -102,7 +167,7 @@ def main(argv: list[str] | None = None) -> int:
 
             return webui.main(host=args.host, port=args.port)
         if args.command == "vcs":
-            text, code = commands.cmd_vcs(args.kb, args.lib, args.action, args.msg)
+            text, code = commands.cmd_vcs(args.kb, args.lib, args.action, args.msg, args.count)
             print(text)
             return code
         problems: list = []
@@ -110,13 +175,67 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "read":
             text, code = commands.cmd_read(nodes, args.target, node=args.node,
                                            raw=args.raw, as_json=args.json, toc=args.toc,
-                                           maxlen=args.maxlen)
+                                           maxlen=args.maxlen, offset=args.offset,
+                                           limit=args.limit, find=args.find, depth=args.depth)
         elif args.command == "search":
             text, code = commands.cmd_search(nodes, args.query, type_=args.type,
                                              limit=args.limit, as_json=args.json,
-                                             offset=args.offset, snippet=args.snippet)
+                                             offset=args.offset, snippet=args.snippet,
+                                             lines=args.lines)
         elif args.command == "diag":
             text, code = commands.cmd_diag(nodes, problems, strict=args.strict)
+        elif args.command == "backlinks":
+            text, code = commands.cmd_backlinks(nodes, args.target, as_json=args.json)
+        elif args.command == "write":
+            nodekb = commands.lib_dir_of(args.kb, args.lib)
+            res = write_mod.write_into(nodekb, nodes, args.target,
+                                       _read_content(args), args.mode)
+            lines = [f"已写入 {res['rel']}（{res['bytes']} 字节，mode={res['mode']}"
+                     + ("，新建文件）" if res.get("created") else "）")]
+            if res.get("tid"):
+                lines.append(f"节点: {res['tid']}")
+            # 写后自检 + 快照（与 MCP kb_write 同构；直接解析避免 load_library 提前 autosnap）
+            from . import diag as diag_mod, advice as advice_mod, vcs, mdlib
+
+            fresh_problems: list = []
+            fresh = mdlib.parse_library(nodekb, fresh_problems)
+            defs = defs_mod.collect_defs(fresh)[0]
+            report, _c = diag_mod.diag(fresh, problems=fresh_problems, lib_root=Path(nodekb), defs=defs)
+            errs, warns = report["errors"], report["warnings"]
+            snap = vcs.maybe_autosnap(nodekb) or ""
+            if snap:
+                lines.append(f"快照: {snap}")
+            elif errs:
+                lines.append("未快照：写后自检有 error，修好后的下一次写入会一并快照")
+            lines.append(f"库状态: {len(fresh)} 节点，{len(errs)} error / {len(warns)} warning")
+            for e in errs[:6]:
+                lines.append(f"  ✗ {e}")
+            for w in warns[:4]:
+                lines.append(f"  ! {w}")
+            text, code = "\n".join(lines), 0
+        elif args.command == "rename":
+            nodekb = commands.lib_dir_of(args.kb, args.lib)
+            report = rename_mod.rename_file_node(nodekb, nodes, args.target, args.new_name,
+                                                 dry_run=args.dry_run)
+            if args.json:
+                print(json.dumps(report, ensure_ascii=False, indent=2))
+                return 0
+            text, code = rename_mod.format_rename(report), 0
+            if not args.dry_run and report.get("renamed"):
+                fresh_problems: list = []
+                fresh = mdlib.parse_library(nodekb, fresh_problems)
+                defs = defs_mod.collect_defs(fresh)[0]
+                from . import diag as diag_mod, vcs
+
+                rep, _c = diag_mod.diag(fresh, problems=fresh_problems, lib_root=Path(nodekb), defs=defs)
+                errs = rep["errors"]
+                text += f"\n库状态: {len(fresh)} 节点，{len(errs)} error / {len(rep['warnings'])} warning"
+                for e in errs[:6]:
+                    text += f"\n  ✗ {e}"
+                if not errs:
+                    snap = vcs.maybe_autosnap(nodekb) or ""
+                    if snap:
+                        text += f"\n快照: {snap}"
         elif args.command == "dump":
             text, code = commands.cmd_dump(nodes, args.out)
         else:
@@ -129,8 +248,6 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def json_dumps(obj) -> str:
-    import json
-
     return json.dumps(obj, ensure_ascii=False, indent=2)
 
 

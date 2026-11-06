@@ -1,6 +1,6 @@
 # NodeKB — Markdown-native, node-based knowledge base
 
-**Your Markdown files are the database.** NodeKB turns a directory of Markdown into an addressable node graph: no database, no sync step, no duplicated state. It exposes a small `read / search / diag` surface for agents (MCP) and humans (CLI + a zero-dependency local WebUI).
+**Your Markdown files are the database.** NodeKB turns a directory of Markdown into an addressable node graph: no database, no sync step, no duplicated state. It gives agents (MCP) and humans (CLI + a zero-dependency local WebUI) a full read/write/search/diag tool surface, sharing the same `.nodekb` library and semantics as the Node plugin [project-node-memory](../dsh-nodekb/) (DSH plugin v1.5.19).
 
 [中文说明](README_CN.md)
 
@@ -10,14 +10,15 @@
 
 When project memory grows past a single file, agents end up reading whole documents to find one value — and values get copy-pasted until they drift apart. NodeKB keeps the text in Markdown only, gives every block a stable address (`TID`), and renders references on demand:
 
-- **Bounded reads** — read one node, one subtree, or one section instead of a 200 KB document.
-- **Single source of truth** — a fact lives in exactly one node; other pages *transclude* it with `[[TID]]`.
-- **Verifiable structure** — `diag` reports dangling references, cycles, duplicate IDs and content drift before they bite.
+- **Bounded reads** — read one node, one subtree, or one section; over-long output is truncated at a line boundary with a continuation offset.
+- **Single source of truth** — a fact is defined once (`<tscl>` definition) and referenced with `[[tscl="…"]]`; structure references use `[[node="…"]]` (a link, never a copy).
+- **Verifiable structure** — three-tier `diag` (errors / warnings / advice) reports dangling references, cycles, duplicate IDs and content drift before they bite.
+- **Guarded writes** — `kb_write` validates TIDs and tag syntax before touching disk (four silent-corruption guards), then self-checks and auto-snapshots.
 
 ## Design baseline
 
 - **Library root = `.nodekb/` inside a skill folder**; every Markdown file below it is parsed recursively — arbitrary directory layouts and custom types work out of the box.
-- **Writing = editing Markdown**; there is no `edit` command. History is handled by an embedded git repo.
+- **Write through tools**: `kb_init` scaffolds → `kb_write` (append / replace / create / node) → `kb_diag`; editing Markdown directly also works (picked up on the next read), but bypasses validation.
 - **Every piece of text is a node**: explicit `<node>` blocks and implicit `##` sections are first-class.
 - **Zero third-party dependencies** (`http.server`, `subprocess`, `re`, `json` only).
 
@@ -96,16 +97,20 @@ Run one stdio MCP server for all libraries; pick a target library with `kb`:
 }
 ```
 
-Tools: `kb_list`, `kb_read`, `kb_search`, `kb_diag`, `kb_vcs_init`, `kb_vcs_status`. There is no write tool — edits are made with the agent's native file tools and picked up on the next read.
+Tools (10, aligned field-by-field with the Node plugin; `kb` accepts a name **or** a path): `kb_list`, `kb_read` (`mode` / `offset` / `limit` / `find` / `depth` / `maxlen`, over-limit truncates with a continuation offset), `kb_search` (`lines` hits), `kb_diag` (three tiers, `format="json"` never throws), `kb_backlinks`, `kb_write` (four modes + guards + post-write diag), `kb_rename` (reference rewriting + final diag), `kb_init` (idempotent scaffold), `kb_register` (register only), `kb_vcs_status`.
 
-Typical flow: `kb_list` → `kb_search(kb=…, query=…)` → `kb_read(kb=…, target=…)`.
+Typical flow: `kb_list` → `kb_search(kb=…, query=…)` → `kb_read(kb=…, target=…)`; to record knowledge: `kb_init` → `kb_write` → `kb_diag`.
+
+Registry lookup order (first wins): in-package `kb_registry.json` → `<cwd>/kb_registry.json` → `<cwd>/.nodekb/kb_registry.json` → `~/.dsh/nodekb/registry.json` (read-only compat with DSH plugin registrations). `kb_register` writes `<cwd>/kb_registry.json` (safe to commit); the in-package registry contains machine-local absolute paths — do not commit it.
 
 ## Embedded version control
 
 - The repository root is the `.nodekb/` directory itself — only knowledge is versioned, never the surrounding skill folder.
-- `kb register` initializes it automatically; existing libraries need one `kb vcs init`.
-- **Auto-snapshot**: after every parse (read/search/diag/WebUI), pending changes are committed as `autosnap: N change(s)`. No manual git required.
-- `kb vcs status` shows the last commit and pending changes; `kb vcs commit --msg …` records a meaningful message.
+- `kb_init` initializes it automatically; existing libraries need one `kb vcs init`.
+- **Auto-snapshot**: after every parse (read/search/diag/WebUI), pending changes are committed as `autosnap: N change(s)`. Writes/renames snapshot again through the caller and report it.
+- **Guards**: `is_repo` compares `git rev-parse --show-toplevel` with the library dir itself (never matches a parent repo), and auto-snapshot/init only runs when the directory is literally named `.nodekb`.
+- A post-write diag with errors skips the snapshot (broken states never enter history).
+- `kb vcs status` shows the last commit and pending changes; `kb vcs log` shows the last N; `kb vcs commit --msg …` records a meaningful message.
 - Missing `git`, or a directory that is not a repository, is a silent no-op.
 
 ## WebUI
@@ -132,14 +137,24 @@ nodekb/
 ├── README.md / README_CN.md / SPEC.md
 ├── kb/
 │   ├── __main__.py     CLI entry point
-│   ├── mdlib.py        parser (.nodekb recursion → node tree)
-│   ├── render.py       rendering (transclusion / toc / raw)
-│   ├── commands.py     read / search / diag / register / list / dump
-│   ├── mcp_server.py   MCP server (stdio, zero dependencies)
+│   ├── parse.py        syntax layer (3 ref syntaxes / fence tracker / attrs)
+│   ├── mdlib.py        parser (.nodekb recursion → node tree + line table)
+│   ├── defs.py         library-wide <tscl> definition table
+│   ├── render.py       rendering (link vs value embed / line windows / toc / raw)
+│   ├── diag.py         three-tier self-check (errors / warnings / advice)
+│   ├── advice.py       "could be leaner" suggestions
+│   ├── tidref.py       prose TID-shaped text checking
+│   ├── rules.py        .nodekb/rules.json conventions check
+│   ├── write.py        write path (4 modes + 4 corruption guards)
+│   ├── rename.py       rename + library-wide reference rewrite
+│   ├── scaffold.py     kb_init skeleton
+│   ├── commands.py     read / search / registry / backlinks / dump
+│   ├── mcp_server.py   MCP server (stdio, zero dependencies, 10 tools)
 │   ├── webui.py        read-only WebUI (http.server, zero dependencies)
-│   └── vcs.py          embedded git auto-snapshots
+│   └── vcs.py          embedded git auto-snapshots + guards
 ├── run_mcp.py          standalone MCP entry point (no PYTHONPATH/cwd needed)
-└── tests/test_core.py  36 regression tests
+├── tests/test_core.py  71 regression tests
+└── tests/parity_py.py  reverse parity vs the Node CLI
 ```
 
 ## Tests

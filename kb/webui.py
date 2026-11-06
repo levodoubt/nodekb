@@ -867,12 +867,14 @@ def _graph(nodes: dict) -> dict:
             if key not in seen:
                 seen.add(key)
                 edges.append({"s": p, "t": tid, "r": "p"})
-        for ref in parse.extract_refs(n["content"]):
-            if ref in nodes and ref != tid:
-                key = (tid, ref, "r")
+        for ref in parse.extract_refs_struct(n["content"]):
+            if ref["kind"] == "tscl":
+                continue  # 值嵌入不是结构边
+            if ref["id"] in nodes and ref["id"] != tid:
+                key = (tid, ref["id"], "r")
                 if key not in seen:
                     seen.add(key)
-                    edges.append({"s": tid, "t": ref, "r": "r"})
+                    edges.append({"s": tid, "t": ref["id"], "r": "r"})
     return {"nodes": g_nodes, "edges": edges}
 
 
