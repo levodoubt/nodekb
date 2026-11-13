@@ -190,8 +190,8 @@ def render_node_window(nodes: dict, tid: str, ctx: Optional[dict] = None,
     return win
 
 
-def subtree_tids(nodes: dict, tid: str) -> set:
-    """子树内的全部 TID（含自身）。"""
+def subtree_tids(nodes: dict, tid: str, include_hidden: bool = False) -> set:
+    """子树内的全部 TID（含自身）。include_hidden=False 时整支跳过归档节点。"""
     out: set = set()
 
     def walk(t: str) -> None:
@@ -199,6 +199,8 @@ def subtree_tids(nodes: dict, tid: str) -> set:
             return
         out.add(t)
         for c in children(nodes, t):
+            if not include_hidden and c.get("hidden"):
+                continue
             walk(c["tid"])
 
     walk(tid)
@@ -213,6 +215,8 @@ def _render_subtree_raw(nodes: dict, tid: str, level: int, ctx: dict) -> str:
     head = "#" * level + " " + title
     parts = [head, expand(node["content"], nodes, [tid], ctx)]
     for child in children(nodes, tid):
+        if child.get("hidden") and not (ctx or {}).get("includeHidden"):
+            continue
         parts.append(_render_subtree_raw(nodes, child["tid"], level + 1, ctx))
     return "\n\n".join(parts)
 
@@ -230,7 +234,7 @@ def render_subtree(nodes: dict, tid: str, level: int = 1, ctx: Optional[dict] = 
     if not ctx.get("_pass2"):
         expanded: set = set()
         _render_subtree_raw(nodes, tid, level, {**ctx, "expanded": expanded})
-        inside = subtree_tids(nodes, tid)
+        inside = subtree_tids(nodes, tid, bool(ctx.get("includeHidden")))
         defs = ctx.get("defs") or {}
         suppress = {tid_ for tid_ in expanded
                     if tid_ in defs and defs[tid_].get("ownerTid") in inside}
@@ -239,16 +243,20 @@ def render_subtree(nodes: dict, tid: str, level: int = 1, ctx: Optional[dict] = 
     return _render_subtree_raw(nodes, tid, level, ctx)
 
 
-def subtree_chars(nodes: dict, tid: str) -> int:
+def subtree_chars(nodes: dict, tid: str, include_hidden: bool = False) -> int:
     """一个节点连同整支后代的字符总量（目录节点自身 content 通常是 0）。"""
     node = nodes.get(tid)
     if node is None:
         return 0
-    return len(node["content"]) + sum(subtree_chars(nodes, c["tid"]) for c in children(nodes, tid))
+    return len(node["content"]) + sum(
+        subtree_chars(nodes, c["tid"], include_hidden)
+        for c in children(nodes, tid)
+        if include_hidden or not c.get("hidden")
+    )
 
 
 def toc_lines(nodes: dict, tid: str, level: int = 0, depth: Optional[int] = None,
-              max_lines: int = 200) -> list[str]:
+              max_lines: int = 200, include_hidden: bool = False) -> list[str]:
     """目录视图：每节点一行（tid · 标题 · 字符数）。
 
     1.5.15 起默认**只往下展开两层**再折叠：以前是整支递归，目录的用处是
@@ -261,12 +269,14 @@ def toc_lines(nodes: dict, tid: str, level: int = 0, depth: Optional[int] = None
         return [f"未找到节点: {tid}"]
     max_depth = depth if isinstance(depth, int) and depth >= 0 else level + 2
     pad = "  " * level
-    kids = children(nodes, tid)
+    # 归档节点默认不出现在目录里；显式 include_hidden 才列出并打标
+    kids = [c for c in children(nodes, tid) if include_hidden or not c.get("hidden")]
     own = len(node["content"])
+    mark = " · 隐藏" if node.get("hidden") else ""
     head = (
-        f"{pad}- {node['tid']} · {node['title'] or '(无标题)'} · {own} 字符 · 整支 {subtree_chars(nodes, tid)} 字符"
+        f"{pad}- {node['tid']} · {node['title'] or '(无标题)'} · {own} 字符 · 整支 {subtree_chars(nodes, tid, include_hidden)} 字符{mark}"
         if kids else
-        f"{pad}- {node['tid']} · {node['title'] or '(无标题)'} · {own} 字符"
+        f"{pad}- {node['tid']} · {node['title'] or '(无标题)'} · {own} 字符{mark}"
     )
     lines = [head]
     if not kids:
@@ -278,24 +288,27 @@ def toc_lines(nodes: dict, tid: str, level: int = 0, depth: Optional[int] = None
         if len(lines) >= max_lines:
             lines.append(f"{pad}  （还有 {len(kids)} 个同级节点未列出：加大 max_lines 或指定更窄的 target）")
             break
-        lines.extend(toc_lines(nodes, child["tid"], level + 1, depth=max_depth, max_lines=max_lines))
+        lines.extend(toc_lines(nodes, child["tid"], level + 1, depth=max_depth,
+                               max_lines=max_lines, include_hidden=include_hidden))
     return lines
 
 
-def toc_tree(nodes: dict, tid: str, depth: int = 0) -> Optional[dict]:
-    """目录树（给 HTML 面板用，与 toc_lines 同源）。"""
+def toc_tree(nodes: dict, tid: str, depth: int = 0, include_hidden: bool = False) -> Optional[dict]:
+    """目录树（给 HTML 面板用，与 toc_lines 同源）。include_hidden 默认 False。"""
     node = nodes.get(tid)
     if node is None:
         return None
+    kids = [c for c in children(nodes, tid) if include_hidden or not c.get("hidden")]
     return {
         "tid": node["tid"],
         "title": node["title"] or "",
         "type": node["type"],
         "kind": node["kind"],
         "positional": bool(node.get("positional")),
+        "hidden": bool(node.get("hidden")),
         "chars": len(node["content"]),
         "source": node["source"],
-        "children": [t for t in (toc_tree(nodes, c["tid"], depth + 1) for c in children(nodes, tid)) if t],
+        "children": [t for t in (toc_tree(nodes, c["tid"], depth + 1, include_hidden) for c in kids) if t],
     }
 
 

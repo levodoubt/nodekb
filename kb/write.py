@@ -239,7 +239,8 @@ def _write_section(nodekb: str, nodes: dict, node: dict, target: str, content: s
     }
 
 
-def write_into(nodekb: str, nodes: dict, target: str, content: str, mode: str = "") -> dict:
+def write_into(nodekb: str, nodes: dict, target: str, content: str, mode: str = "",
+               allow_hidden: bool = False) -> dict:
     """写库入口（对齐 Node writeInto）。返回 {rel, abs, bytes, mode, created, tid?, lines?}。"""
     target = str(target or "").strip()
     # 内容先归一成 LF：CRLF 抄回来再按文件 eol 拼回，不会出现 \r\r\n
@@ -268,6 +269,12 @@ def write_into(nodekb: str, nodes: dict, target: str, content: str, mode: str = 
         node = nodes.get(target)
         if not node:
             _fail(f"库里没有显式节点「{target}」。要新建文件请用相对路径（如 lessons/003.md）")
+        # 归档节点默认只读：留档的目的是「别再长」，顺手写回去等于归档白做
+        if node.get("hidden") and not allow_hidden:
+            _fail(
+                f"「{target}」是归档（隐藏）节点，默认不写。确认要改归档内容就传 allow_hidden=True"
+                f"（写归档通常意味着它不该再归档，考虑先取消隐藏）"
+            )
         if node.get("kind") == "section":
             return _write_section(nodekb, nodes, node, target, content)
         if node.get("kind") != "node":
@@ -340,12 +347,14 @@ def write_into(nodekb: str, nodes: dict, target: str, content: str, mode: str = 
         _fail(f"未知 mode: {mode}（可用 append / replace / create / node）")
     abs_ = _abs_in(nodekb, target)
     rel = _rel_of(nodekb, abs_) or target
-    # 点开头的目录/文件会被解析器跳过：写进去等于写了个看不见的文件
-    dot_seg = next((s for s in rel.split("/") if s.startswith(".")), None)
-    if dot_seg is not None:
+    # 点开头的目录/文件会被解析器跳过：写进去等于写了个看不见的文件。
+    # 唯一例外：`.hidden/` 是「文件级归档」的约定目录（里面的 md 仍被解析，只是标记为隐藏）。
+    dot_segs = [s for s in rel.split("/") if s.startswith(".")]
+    stray = next((s for s in dot_segs if s != ".hidden"), None)
+    if stray is not None:
         _fail(
-            f"路径里有点开头的目录/文件（「{dot_seg}」在 {rel} 里）：解析器会跳过它们，写进去等于写了个看不见的文件。"
-            f"换成不以点开头的名字，或先确认这份内容属于库外。"
+            f"路径里有点开头的目录/文件（「{stray}」在 {rel} 里）：解析器会跳过它们，写进去等于写了个看不见的文件。"
+            f"换成不以点开头的名字（要归档请放进 .hidden/ 目录），或先确认这份内容属于库外。"
         )
     existing = _read_text(abs_)
     if mode == "create" and existing is not None:

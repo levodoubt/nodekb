@@ -164,6 +164,9 @@ def cmd_vcs(kb: Optional[str], lib: Optional[str], action: str, msg: Optional[st
 # 整支渲染字符上限（0 = 不限）。防止一次调用打爆上下文（root ≈ 23.5 万字符）。
 DEFAULT_MAXLEN = 50000
 
+# 按 TID 直接读到归档节点时的脚注：让读者知道「你没看错，这东西平时不出现」
+HIDDEN_NOTE = "\n\n（此节点标记为隐藏，按 TID 仍可读，--hidden 可显式展开）"
+
 
 def clip_text(text: str, max_lines: int = 0, max_chars: int = 0) -> dict:
     """把长文本裁到行边界内：先看字符上限，再看行数上限。
@@ -213,6 +216,7 @@ def read(nodes: dict, target: str, opts: Optional[dict] = None) -> dict:
     limit = int(opts.get("limit") or 0)
     find = str(opts.get("find") or "").strip()
     depth = opts.get("depth")
+    include_hidden = bool(opts.get("include_hidden"))
     try:
         tid = render.resolve_path(nodes, target)
     except (ValueError, KeyError) as e:
@@ -235,17 +239,20 @@ def read(nodes: dict, target: str, opts: Optional[dict] = None) -> dict:
     try:
         if toc:
             lines = render.toc_lines(nodes, tid, 0,
-                                     depth=int(depth) if depth is not None else None)
-            return {"text": "\n".join(lines), "code": 0}
+                                     depth=int(depth) if depth is not None else None,
+                                     include_hidden=include_hidden)
+            return {"text": "\n".join(lines), "code": 0, "hidden": bool(nodes[tid].get("hidden"))}
         if raw:
             return {"text": json.dumps(render.node_info(nodes, tid), ensure_ascii=False, indent=2), "code": 0}
         ctx = make_ctx(nodes, opts.get("lib_root"), opts.get("defs"))
+        ctx["includeHidden"] = include_hidden
         node_obj = nodes[tid]
 
         # find：只给命中行，不给正文（省得为了找一个词读整段）
         if find:
             found = find_with_fallback(nodes, tid, find, deep=not node_only,
-                                       max_=20, lib_root=ctx.get("lib_root"))
+                                       max_=20, lib_root=ctx.get("lib_root"),
+                                       include_hidden=include_hidden)
             hits = found["hits"]
             if not hits:
                 return {"text": f"未命中: {find}（{'本节点' if node_only else '本支'}）", "code": 1,
@@ -279,11 +286,14 @@ def read(nodes: dict, target: str, opts: Optional[dict] = None) -> dict:
                     )
                 elif win["end"] < win["total"]:
                     text += f"\n\n（本节点后面还有 {win['total'] - win['end']} 行，继续用 offset={win['end'] + 1}）"
-            kids = [c for c in nodes.values() if c["parent_tid"] == tid]
+            kids = [c for c in nodes.values()
+                    if c["parent_tid"] == tid and (include_hidden or not c.get("hidden"))]
             if kids:
                 # 反直觉提示：带 ## 子节的页面只读 node 只回前言
                 text += f"\n\n（本节点含 {len(kids)} 个子节：正文在子节里；看结构用 toc 模式，看整支不要传 node）"
-            return {"text": text, "code": 0}
+            if node_obj.get("hidden"):
+                text += HIDDEN_NOTE
+            return {"text": text, "code": 0, "hidden": bool(node_obj.get("hidden"))}
 
         out = render.render_subtree(nodes, tid, 1, ctx)
         all_lines = out.split("\n")
@@ -305,7 +315,9 @@ def read(nodes: dict, target: str, opts: Optional[dict] = None) -> dict:
             nxt = last + 1
             if nxt <= total:
                 text += f"\n\n（后面还有 {total - last} 行，继续用 offset={nxt}" + (f"，maxlen={maxlen}" if maxlen else "") + "）"
-        return {"text": text, "code": 0}
+        if node_obj.get("hidden") and not include_hidden:
+            text += HIDDEN_NOTE
+        return {"text": text, "code": 0, "hidden": bool(node_obj.get("hidden"))}
     except render.TransclusionError as e:
         return {"text": f"错误: {e}", "code": 2}
     except (KeyError, OSError) as e:
@@ -409,12 +421,12 @@ def _rel_file(source: str, lib_root: Optional[str]) -> str:
 
 
 def find_lines(nodes: dict, tid: str, term: str, max_: int = 20, deep: bool = True,
-               lib_root: Optional[str] = None) -> list[dict]:
+               lib_root: Optional[str] = None, include_hidden: bool = False) -> list[dict]:
     """在一个节点的子树里找逐行命中（deep=False 只看本节点）。
 
     行号是「同一次解析快照内的临时坐标」（文件被改动后要重新解析），不写进文档引用。
     """
-    tids = sorted(render.subtree_tids(nodes, tid)) if deep else [tid]
+    tids = sorted(render.subtree_tids(nodes, tid, include_hidden)) if deep else [tid]
     hits: list[dict] = []
     for t in tids:
         node = nodes.get(t)
@@ -431,7 +443,7 @@ def find_lines(nodes: dict, tid: str, term: str, max_: int = 20, deep: bool = Tr
 
 
 def find_with_fallback(nodes: dict, tid: str, term: str, deep: bool = True, max_: int = 20,
-                       lib_root: Optional[str] = None) -> dict:
+                       lib_root: Optional[str] = None, include_hidden: bool = False) -> dict:
     """kb_read find= 的唯一实现：先整串子串匹配，零命中时按词退让（每个词都要出现、不限顺序）。
 
     返回 {hits, used, loose}；used 是实际用的检索词（退让时形如 `甲 + 乙`）。
@@ -439,7 +451,7 @@ def find_with_fallback(nodes: dict, tid: str, term: str, deep: bool = True, max_
     raw = str(term or "").strip()
     if not raw:
         return {"hits": [], "used": raw, "loose": False}
-    hits = find_lines(nodes, tid, raw, max_=max_, deep=deep, lib_root=lib_root)
+    hits = find_lines(nodes, tid, raw, max_=max_, deep=deep, lib_root=lib_root, include_hidden=include_hidden)
     if hits:
         return {"hits": hits, "used": raw, "loose": False}
     # 退让：拆词后每个词都要出现。`Fresnel coefficient` 因此能找到 `Fresnel reflection coefficient`
@@ -448,7 +460,8 @@ def find_with_fallback(nodes: dict, tid: str, term: str, deep: bool = True, max_
     if len(words) < 2:
         return {"hits": [], "used": raw, "loose": False}
     key = lambda h: f"{h['tid']}#{h['contentLine']}"  # noqa: E731
-    sets = [find_lines(nodes, tid, w, max_=400, deep=deep, lib_root=lib_root) for w in words]
+    sets = [find_lines(nodes, tid, w, max_=400, deep=deep, lib_root=lib_root,
+                       include_hidden=include_hidden) for w in words]
     if not all(sets):
         return {"hits": [], "used": raw, "loose": False}
     common = sets[0]
@@ -468,11 +481,14 @@ def format_find(term: str, hits: list[dict]) -> str:
 
 def search(nodes: dict, query: str, type_: Optional[str] = None, limit: int = 10,
            offset: int = 0, snippet: int = 240, defs: Optional[dict] = None,
-           lib_root: Optional[str] = None, lines: bool = False) -> dict:
+           lib_root: Optional[str] = None, lines: bool = False,
+           include_hidden: bool = False) -> dict:
     """检索：2-gram 词面倒排 + 多词加权 + LIKE 兜底。返回 {total, count, offset, hits}。"""
     terms = _search_terms(query)
     idx: dict[str, set[str]] = {}
     for node in nodes.values():
+        if node.get("hidden") and not include_hidden:
+            continue  # 归档节点默认不参与检索
         text = f"{node['title']}\n{node['content']}\n{node['tid']}".lower()
         grams: set[str] = set()
         for tok in _INDEX_TOKEN_RE.findall(text):
@@ -498,6 +514,8 @@ def search(nodes: dict, query: str, type_: Optional[str] = None, limit: int = 10
             rows.append(node)
     if not rows:  # LIKE 兜底：2-gram 未命中（生僻词/整句）时退回子串匹配
         for node in nodes.values():
+            if node.get("hidden") and not include_hidden:
+                continue
             if type_ and node["type"] != type_:
                 continue
             if query not in node["title"] and query not in node["content"] and query not in node["tid"]:
@@ -519,6 +537,7 @@ def search(nodes: dict, query: str, type_: Optional[str] = None, limit: int = 10
         hit = {
             # tid=稳定句柄（位置型段落上溯到文件/显式节点），ref=实际命中节点，positional 标记
             "tid": stable, "ref": node["tid"], "positional": bool(node.get("positional")),
+            "hidden": bool(node.get("hidden")),
             "type": node["type"], "title": node["title"],
             "source": node["source"],
             "snippet": text[max(0, idx0 - half): idx0 + half + 1],  # 保留换行/缩进
@@ -536,7 +555,8 @@ def format_search(query: str, result: dict) -> str:
         return f"无匹配: {query}"
     out = []
     for h in result["hits"]:
-        one = f"{h['tid']}  [{h['type']}] {h['title']}\n    …{h['snippet']}…"
+        mark = "（隐藏）" if h.get("hidden") else ""
+        one = f"{h['tid']}  [{h['type']}] {h['title']}{mark}\n    …{h['snippet']}…"
         if h.get("lines"):
             file = re.sub(r"#L.*$", "", str(h.get("source") or ""))
             one += "\n" + "\n".join(f"    {file}#L{l['line']}  {l['text']}" for l in h["lines"])
@@ -553,10 +573,11 @@ def cmd_search(
     offset: int = 0,
     snippet: int = 240,
     lines: bool = False,
+    include_hidden: bool = False,
 ) -> tuple[str, int]:
     """CLI/WebUI 兼容包装。as_json 时回结构化 JSON（hit 里可选带 lines）。"""
     result = search(nodes, query, type_=type_, limit=limit, offset=offset,
-                    snippet=snippet, lines=lines,
+                    snippet=snippet, lines=lines, include_hidden=include_hidden,
                     defs=collect_defs(nodes)[0], lib_root=_LAST_LIB_ROOT)
     if as_json:
         return json.dumps(result, ensure_ascii=False, indent=2), 0

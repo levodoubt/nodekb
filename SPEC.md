@@ -56,8 +56,8 @@
 ## 4. 命令接口（CLI 与 MCP 同签名）
 
 ```
-read <tid> [--node] [--toc] [--raw] [--json] [--kb N | --lib 技能目录或.nodekb]
-search <query> [--type T] [--limit N] [--json] [--kb N | --lib …]
+read <tid> [--node] [--toc] [--raw] [--hidden] [--json] [--kb N | --lib 技能目录或.nodekb]
+search <query> [--type T] [--limit N] [--hidden] [--json] [--kb N | --lib …]
 diag [--json] [--kb N | --lib …]
 dump --out <dir> [--kb N | --lib …]
 register <name> <技能目录>      # 自动创建 .nodekb 库根 + 初始化内嵌 git
@@ -75,14 +75,22 @@ webui [--host 127.0.0.1] [--port 8666]   # 只读本地 WebUI
 ## 5. MCP 通用化
 
 - 只配置一个 nodekb 本体 MCP（stdio），目标库通过 `kb`（注册名或路径）选择。
-- 十工具（与 Node 版 dsh-nodekb 1.5.19 插件逐字对齐）：
+- 十一工具（与 Node 版 dsh-nodekb 1.6.0 插件逐字对齐）：
   `kb_list` / `kb_read` / `kb_search` / `kb_diag` / `kb_backlinks` /
-  `kb_rename` / `kb_write` / `kb_init` / `kb_register` / `kb_vcs_status`。
+  `kb_rename` / `kb_write` / `kb_hide` / `kb_init` / `kb_register` / `kb_vcs_status`。
 - `kb_read`：`mode`（subtree/node/toc/raw）+ `offset/limit` 行窗（两套坐标：本节点正文行 / 渲染行）+
   `find`（只回命中行，整串没中按词退让）+ `depth`（toc 层数）+ `maxlen`（超限截断 + 续读 offset）。
 - `kb_diag` 三档（errors/warnings/advice）；`format="json"` 不抛异常，按 `exit_code` 分支。
-- `kb_write` 四 mode（append/replace/create/node）+ 四道静默损坏拦截，写后自检有 error 不快照。
-- `kb_rename` 同目录约束 + 三语法引用与 `tid=/name=/parent=` 属性重写 + 收尾自检。
+- `kb_write` 四 mode（append/replace/create/node）+ 四道静默损坏拦截，写后自检有 error 不快照；
+  归档（隐藏）节点默认拒写，`allow_hidden: true` 才写。
+- `kb_rename` 同目录约束 + 三语法引用与 `tid=/name=/parent=` 属性重写 + 收尾自检；
+  CLI `rename --batch <计划.json>` 批量改名（计划数组逐条重读库执行，中途失败即停并列出已完成）。
+- `kb_hide` 归档/恢复一个入口（`target` 归档、`unhide` 恢复，二选一互斥）：正文整段搬进同目录
+  `.hidden/` 归档文档（按 `rules.json` `limits.bytes` 打包，放不下才新建；单条超上限仍归档、
+  回执带 oversize）；TID 与父节点不变，未编号段改 `<文件TID>:archived-N` 并回写子节点 `parent`；
+  锚点（前后兄弟）记在侧车 `.hidden/.archive.json`，`unhide` 按锚点插回原位；文件节点整份移进/移出
+  `.hidden/`；手写 `{hidden}`/`hidden="true"` 的 unhide 只去标记。读/检索默认不含归档节点，
+  `include_hidden` 才见（按 TID 直读归档节点不受限）。
 - `kb_init` 幂等铺骨架（README/entry/overview/lessons/todo/diag_ignore）+ git init；
   `kb_register` 只登记已存在的库，写 `<cwd>/kb_registry.json`。
 - 注册表多源合并（先到先得）：包内 → `<cwd>/kb_registry.json` → `<cwd>/.nodekb/kb_registry.json`

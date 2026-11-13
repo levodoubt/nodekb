@@ -13,7 +13,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from kb import commands, defs as defs_mod, diag as diag_mod, mdlib, parse, render, rename as rename_mod, vcs, write as write_mod
+from kb import commands, defs as defs_mod, diag as diag_mod, hide as hide_mod, mdlib, parse, render, rename as rename_mod, vcs, write as write_mod
+from kb import __main__ as kb_main
+from kb import mcp_server
 
 
 def make_lib(files: dict[str, str], sub: str = "doc") -> str:
@@ -718,6 +720,232 @@ class TestVcs(unittest.TestCase):
         text, code = commands.cmd_vcs(None, str(tmp), "commit", msg="手动提交")
         self.assertEqual(code, 0)
         self.assertIn("无变更", text)
+
+
+class TestHide(unittest.TestCase):
+    def test_file_archive_and_restore(self):
+        tmp = make_lib({"a.md": "# A\n", "b.md": "# B\n"})
+        nodekb = str(Path(tmp) / ".nodekb")
+        res = hide_mod.set_hidden(nodekb, parse(tmp), "doc:a", True)
+        self.assertTrue(res["hidden"])
+        self.assertEqual(res["kind"], "file")
+        self.assertIn("moved", res)
+        hd = Path(nodekb) / "doc" / ".hidden"
+        self.assertTrue((hd / "a.md").exists())
+        self.assertFalse((Path(nodekb) / "doc" / "a.md").exists())
+        self.assertTrue(parse(tmp)["doc:a"]["hidden_self"])
+        res2 = hide_mod.set_hidden(nodekb, parse(tmp), "doc:a", False)
+        self.assertFalse(res2["hidden"])
+        self.assertTrue((Path(nodekb) / "doc" / "a.md").exists())
+        self.assertFalse((hd / "a.md").exists())
+
+    def test_section_archive_restore_anchor(self):
+        tmp = make_lib({"01.md": "# F\n\n## 1.1 甲\n\n正文甲。\n\n## 1.2 乙\n\n正文乙。\n"})
+        nodekb = str(Path(tmp) / ".nodekb")
+        res = hide_mod.set_hidden(nodekb, parse(tmp), "doc:01:1.1", True)
+        self.assertEqual(res["tid"], "doc:01:1.1")  # 编号标题 TID 不漂移
+        self.assertTrue(res["created"])
+        # 原文搬走、归档落 .hidden/ 显式节点容器
+        text = (Path(nodekb) / "doc" / "01.md").read_text(encoding="utf-8")
+        self.assertNotIn("正文甲", text)
+        doc = next((Path(nodekb) / "doc" / ".hidden").glob("*.md")).read_text(encoding="utf-8")
+        self.assertIn('<node name="doc:01:1.1"', doc)
+        self.assertIn('hidden="true"', doc)
+        self.assertIn("正文甲", doc)
+        idx = json.loads((Path(nodekb) / "doc" / ".hidden" / ".archive.json").read_text(encoding="utf-8"))
+        entry = idx["entries"]["doc:01:1.1"]
+        self.assertEqual(entry["file"], "doc/01.md")
+        self.assertEqual(entry["kind"], "section")
+        self.assertIsNone(entry["after"])
+        self.assertEqual(entry["before"]["kind"], "section")
+        # 归档段默认不进目录，include_hidden 才出现
+        nodes_h = parse(tmp)
+        self.assertTrue(nodes_h["doc:01:1.1"]["hidden"])
+        self.assertNotIn("甲", "\n".join(render.toc_lines(nodes_h, "doc:01")))
+        self.assertIn("甲", "\n".join(render.toc_lines(nodes_h, "doc:01", include_hidden=True)))
+        # 恢复：按锚点插回「1.2 乙」前面
+        res2 = hide_mod.set_hidden(nodekb, parse(tmp), "doc:01:1.1", False)
+        self.assertFalse(res2["hidden"])
+        text2 = (Path(nodekb) / "doc" / "01.md").read_text(encoding="utf-8")
+        self.assertLess(text2.index("正文甲"), text2.index("正文乙"))
+        self.assertFalse((Path(nodekb) / "doc" / ".hidden" / ".archive.json").exists())
+
+    def test_unnumbered_section_renamed_and_reparented(self):
+        tmp = make_lib({"01.md": "# F\n\n## 走你\n\n正文一。\n\n<node name=\"kid\" parent=\"doc:01:1\">子内容</node>\n\n## 落定\n\n正文二。\n"})
+        nodekb = str(Path(tmp) / ".nodekb")
+        res = hide_mod.set_hidden(nodekb, parse(tmp), "doc:01:1", True)
+        # 段标题没编号 → 位置序号会与后移的段撞 TID，改用 :archived-1
+        self.assertEqual(res["tid"], "doc:01:archived-1")
+        self.assertEqual(res["renamed"]["from"], "doc:01:1")
+        doc = next((Path(nodekb) / "doc" / ".hidden").glob("*.md")).read_text(encoding="utf-8")
+        self.assertIn('parent="doc:01:archived-1"', doc)  # 子节点跟着改挂
+        # 恢复后 parent 改回新的稳定 TID
+        hide_mod.set_hidden(nodekb, parse(tmp), "doc:01:archived-1", False)
+        text = (Path(nodekb) / "doc" / "01.md").read_text(encoding="utf-8")
+        self.assertIn("正文一", text)
+        self.assertIn('parent="doc:01:1"', text)
+
+    def test_explicit_node_span_with_children(self):
+        tmp = make_lib({"01.md": "# F\n\n<node name=\"a\">甲\n<node name=\"b\" parent=\"a\">乙</node>\n尾行\n</node>\n\n<node name=\"c\">丙</node>\n"})
+        nodekb = str(Path(tmp) / ".nodekb")
+        res = hide_mod.set_hidden(nodekb, parse(tmp), "a", True)
+        self.assertEqual(res["tid"], "a")
+        text = (Path(nodekb) / "doc" / "01.md").read_text(encoding="utf-8")
+        self.assertNotIn("尾行", text)  # 带子节点整支搬走（含配对 </node>）
+        self.assertIn("丙", text)
+        doc = next((Path(nodekb) / "doc" / ".hidden").glob("*.md")).read_text(encoding="utf-8")
+        self.assertIn("乙", doc)
+        # 恢复插回「c」前面
+        hide_mod.set_hidden(nodekb, parse(tmp), "a", False)
+        text2 = (Path(nodekb) / "doc" / "01.md").read_text(encoding="utf-8")
+        self.assertLess(text2.index("尾行"), text2.index("丙"))
+
+    def test_unhide_handwritten_markers(self):
+        tmp = make_lib({"01.md": "# F\n\n## 隐藏段 {hidden}\n\n秘密。\n\n<node name=\"n\" hidden=\"true\">藏</node>\n"})
+        nodekb = str(Path(tmp) / ".nodekb")
+        nodes = parse(tmp)
+        sec = next(n for n in nodes.values() if n["kind"] == "section" and n["hidden_self"])
+        res = hide_mod.set_hidden(nodekb, nodes, sec["tid"], False)
+        self.assertEqual(res["kind"], "section")
+        nodes2 = parse(tmp)
+        res2 = hide_mod.set_hidden(nodekb, nodes2, "n", False)
+        self.assertEqual(res2["kind"], "node")
+        text = (Path(nodekb) / "doc" / "01.md").read_text(encoding="utf-8")
+        self.assertNotIn("{hidden}", text)
+        self.assertNotIn("hidden=", text)
+        self.assertIn("秘密。", text)
+        self.assertIn("藏", text)
+        self.assertFalse((Path(nodekb) / "doc" / ".hidden").exists())  # 手写标记不动文件
+
+    def test_oversize_single_piece(self):
+        tmp = make_lib({"01.md": "# F\n\n## 1 大\n\n" + "长正文。" * 40 + "\n"})
+        nodekb = str(Path(tmp) / ".nodekb")
+        (Path(nodekb) / "rules.json").write_text(
+            json.dumps({"limits": {"bytes": {"doc": 100}}}), encoding="utf-8")
+        res = hide_mod.set_hidden(nodekb, parse(tmp), "doc:01:1", True)
+        self.assertIsNotNone(res["oversize"])  # 单条超上限仍归档、回执带 oversize
+        self.assertEqual(res["oversize"]["limit"], 100)
+        self.assertGreater(res["oversize"]["bytes"], 100)
+
+    def test_error_messages(self):
+        tmp = make_lib({"01.md": "# F\n\n## 1 甲\n\n正文。\n"})
+        nodekb = str(Path(tmp) / ".nodekb")
+        with self.assertRaisesRegex(ValueError, "target 必填"):
+            hide_mod.set_hidden(nodekb, parse(tmp), "", True)
+        with self.assertRaisesRegex(ValueError, "不在 .hidden/ 里"):
+            hide_mod.set_hidden(nodekb, parse(tmp), "doc:01", False)  # 文件节点
+        with self.assertRaisesRegex(ValueError, "本来就不是隐藏节点"):
+            hide_mod.set_hidden(nodekb, parse(tmp), "doc:01:1", False)  # 段节点
+        with self.assertRaisesRegex(ValueError, "库里没有节点"):
+            hide_mod.set_hidden(nodekb, parse(tmp), "doc:zzz", True)
+
+    def test_search_include_hidden_and_write_guard(self):
+        tmp = make_lib({"01.md": "# F\n\n## 1 甲\n\n正文甲。\n"})
+        nodekb = str(Path(tmp) / ".nodekb")
+        hide_mod.set_hidden(nodekb, parse(tmp), "doc:01:1", True)
+        nodes = parse(tmp)
+        text, _c = commands.cmd_search(nodes, "正文甲", as_json=True)
+        self.assertNotIn("正文甲", text)  # 默认不搜归档
+        text2, _c = commands.cmd_search(nodes, "正文甲", as_json=True, include_hidden=True)
+        self.assertIn("正文甲", text2)
+        # 归档节点默认拒写
+        with self.assertRaises(ValueError):
+            write_mod.write_into(nodekb, nodes, "doc:01:1", "改", "node")
+        res = write_mod.write_into(nodekb, parse(tmp), "doc:01:1", "改", "node", allow_hidden=True)
+        self.assertEqual(res["tid"], "doc:01:1")
+
+
+class TestHideTool(unittest.TestCase):
+    def test_kb_hide_mutual_exclusion(self):
+        tmp = make_lib({"01.md": "# F\n"})
+        r = mcp_server._call_tool({"name": "kb_hide", "arguments": {"target": "doc:01", "unhide": "doc:01", "kb": tmp}})
+        self.assertTrue(r.get("isError"))
+        self.assertIn("只能给一个", r["content"][0]["text"])
+        r2 = mcp_server._call_tool({"name": "kb_hide", "arguments": {"kb": tmp}})
+        self.assertTrue(r2.get("isError"))
+        self.assertIn("没有参数", r2["content"][0]["text"])
+
+    def test_kb_hide_receipt_and_read_hidden(self):
+        tmp = make_lib({"01.md": "# F\n\n## 1 甲\n\n正文甲。\n\n## 2 乙\n\n正文乙。\n"})
+        r = mcp_server._call_kb_hide({"target": "doc:01:1", "kb": tmp, "format": "json"})
+        self.assertFalse(r.get("isError"))
+        body = json.loads(r["content"][0]["text"])
+        self.assertTrue(body["hidden"])
+        self.assertEqual(body["tid"], "doc:01:1")
+        r2 = mcp_server._call_kb_hide({"target": "doc:01:2", "kb": tmp})
+        self.assertIn("已归档", r2["content"][0]["text"])
+        self.assertIn("库状态", r2["content"][0]["text"])
+        # 读/检索入口与 CLI 一致：默认不含归档节点，include_hidden 才出现
+        t1 = mcp_server._call_tool({"name": "kb_read", "arguments": {"target": "doc:01", "mode": "toc", "kb": tmp}})
+        self.assertNotIn("甲", t1["content"][0]["text"])
+        t2 = mcp_server._call_tool({"name": "kb_read", "arguments": {"target": "doc:01", "mode": "toc", "kb": tmp, "include_hidden": True}})
+        self.assertIn("甲", t2["content"][0]["text"])
+        s1 = mcp_server._call_tool({"name": "kb_search", "arguments": {"query": "正文甲", "kb": tmp}})
+        self.assertIn("无匹配", s1["content"][0]["text"])
+        s2 = mcp_server._call_tool({"name": "kb_search", "arguments": {"query": "正文甲", "kb": tmp, "include_hidden": True}})
+        self.assertIn("正文甲", s2["content"][0]["text"])
+
+
+class TestRenameBatch(unittest.TestCase):
+    def test_plan_formats(self):
+        import tempfile as _tf
+        d = Path(_tf.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(d, ignore_errors=True))
+        p1 = d / "p1.json"
+        p1.write_text(json.dumps([{"target": "doc:a", "new_name": "b"}]), encoding="utf-8")
+        self.assertEqual(kb_main._read_rename_plan(str(p1)),
+                         [{"target": "doc:a", "new_name": "b"}])
+        p2 = d / "p2.json"
+        p2.write_text(json.dumps({"renames": [["doc/a.md", "b"]]}), encoding="utf-8")
+        self.assertEqual(kb_main._read_rename_plan(str(p2)),
+                         [{"target": "doc/a.md", "new_name": "b"}])
+        p3 = d / "p3.json"
+        p3.write_text(json.dumps([{"target": "doc:a"}]), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "计划第 1 项缺"):
+            kb_main._read_rename_plan(str(p3))
+        p4 = d / "p4.json"
+        p4.write_text("{}", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "计划文件必须是数组"):
+            kb_main._read_rename_plan(str(p4))
+
+    def test_batch_rename_json(self):
+        import io
+        from contextlib import redirect_stdout
+        tmp = make_lib({"01.md": "<node name=\"a\">[[node=\"doc:02\"]]</node>\n",
+                        "02.md": "# 二\n", "04.md": "# 四\n"})
+        plan = Path(tmp) / "plan.json"
+        plan.write_text(json.dumps([{"target": "doc:02", "new_name": "03-x"},
+                                    {"target": "doc:04", "new_name": "05-y"}]), encoding="utf-8")
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = kb_main.main(["rename", "--batch", str(plan), "--lib", str(tmp), "--json"])
+        self.assertEqual(code, 0)
+        data = json.loads(buf.getvalue())
+        self.assertEqual(data["count"], 2)
+        self.assertFalse(data["dry_run"])
+        self.assertTrue(data["reports"][0]["renamed"])
+        self.assertTrue((Path(tmp) / ".nodekb" / "doc" / "03-x.md").exists())
+        text = (Path(tmp) / ".nodekb" / "doc" / "01.md").read_text(encoding="utf-8")
+        self.assertIn("doc:03-x", text)  # 引用也改了
+
+    def test_batch_stops_on_error(self):
+        import io
+        from contextlib import redirect_stdout, redirect_stderr
+        tmp = make_lib({"01.md": "# 一\n", "02.md": "# 二\n"})
+        plan = Path(tmp) / "plan.json"
+        plan.write_text(json.dumps([{"target": "doc:01", "new_name": "03-x"},
+                                    {"target": "doc:zzz", "new_name": "06-z"}]), encoding="utf-8")
+        err = io.StringIO()
+        with redirect_stdout(io.StringIO()), redirect_stderr(err):
+            code = kb_main.main(["rename", "--batch", str(plan), "--lib", str(tmp)])
+        self.assertEqual(code, 2)
+        msg = err.getvalue()
+        self.assertIn("执行到第 2 / 2 条失败", msg)
+        self.assertIn("前 1 条已落盘", msg)
+        self.assertIn("doc/01.md→doc/03-x.md", msg)
+        # 第一条已落盘、第二条没动
+        self.assertTrue((Path(tmp) / ".nodekb" / "doc" / "03-x.md").exists())
+        self.assertFalse((Path(tmp) / ".nodekb" / "doc" / "06-z.md").exists())
 
 
 if __name__ == "__main__":

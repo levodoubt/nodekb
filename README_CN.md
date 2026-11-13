@@ -86,13 +86,14 @@ python -m kb diag                 --kb mykb
 ## 命令
 
 ```
-read      <tid> [--node] [--toc] [--raw] [--json] [--maxlen N] [--offset N] [--limit N]
+read      <tid> [--node] [--toc] [--raw] [--json] [--hidden] [--maxlen N] [--offset N] [--limit N]
           [--find TERM] [--depth N] [--kb NAME | --lib PATH]
-search    <query> [--type T] [--limit N] [--offset N] [--snippet N] [--lines] [--json] [--kb …]
+search    <query> [--type T] [--limit N] [--offset N] [--snippet N] [--lines] [--hidden] [--json] [--kb …]
 diag      [--strict] [--kb …]
 backlinks <tid> [--json] [--kb …]
-write     <target> --content TEXT|--content-file F [--mode append|replace|create|node] [--kb …]
+write     <target> --content TEXT|--content-file F [--mode append|replace|create|node] [--allow-hidden] [--kb …]
 rename    <target> <new_name> [--dry-run] [--json] [--kb …]
+rename    --batch <计划.json> [--dry-run] [--json] [--kb …]   # 批量改名（逐条执行，中途失败即停）
 init      [<dir>] [--parts doc,index]                # 建库骨架（幂等）
 register  <skill-dir> [<name>]                       # 只登记（写 <cwd>/kb_registry.json）
 dump      --out <dir> [--kb …]
@@ -101,9 +102,9 @@ vcs       init|status|log|commit [--msg TEXT] [--count N] [--kb …]
 webui     [--host 127.0.0.1] [--port 8666]
 ```
 
-- **read** —— 默认渲染整支。`--maxlen`（默认 50000）超限**不再报错**，截断到行边界并给 `offset=` 续读坐标；`--offset/--limit` 分窗读（`--node` 按本节点正文行、整支按渲染行，头部写明两套坐标）；`--find` 只回命中行（整串没中按词退让）；`--toc` 默认展开两层。target 也可以是 `<tscl>` 定义 id（回定义体与被引列表）。
-- **write** —— 四道静默损坏拦截：CRLF 归一、`<node>`/`<tscl>` 标签成对且独占一行、路径必须小写 `.md` 且无点开头段、段写入幂等；`mode=node` 的标题规则（首行同级可换、同标题剥掉、更深拒绝）。写后自检有 error 不进快照。
-- **rename** —— 只能同目录文件名；`[[node=]]`/`[[tscl=]]`/旧引用与 `tid=`/`name=`/`parent=` 属性一起重写；slug 撞名拒绝；只改大小写走中转名；写前重读校验，别人刚改过的文件跳过。
+- **read** —— 默认渲染整支。`--maxlen`（默认 50000）超限**不再报错**，截断到行边界并给 `offset=` 续读坐标；`--offset/--limit` 分窗读（`--node` 按本节点正文行、整支按渲染行，头部写明两套坐标）；`--find` 只回命中行（整串没中按词退让）；`--toc` 默认展开两层；`--hidden` 才把归档节点列进目录/整支（按 TID 直读归档节点不受此限）。target 也可以是 `<tscl>` 定义 id（回定义体与被引列表）。
+- **write** —— 四道静默损坏拦截：CRLF 归一、`<node>`/`<tscl>` 标签成对且独占一行、路径必须小写 `.md` 且无点开头段、段写入幂等；`mode=node` 的标题规则（首行同级可换、同标题剥掉、更深拒绝）。写后自检有 error 不进快照。归档（隐藏）节点默认拒写，要改归档内容才加 `--allow-hidden`。
+- **rename** —— 只能同目录文件名；`[[node=]]`/`[[tscl=]]`/旧引用与 `tid=`/`name=`/`parent=` 属性一起重写；slug 撞名拒绝；只改大小写走中转名；写前重读校验，别人刚改过的文件跳过。`--batch <计划.json>` 批量改名：计划是 `[{"target":…,"new_name":…}]`（或 `{"renames":[…]}`、`[["a","b"]]`），逐条重新读库执行，**中途失败即停**并列出已完成条目（`--dry-run` 演练）。
 - **search** —— 实时 2-gram 倒排 + 多词加权 + LIKE 兜底。命中返回**稳定 `tid`**（位置型小节 ID 自动上溯到文件/锚点节点）、实际命中 `ref`、`positional` 标记、`--lines` 行级命中，以及**保留换行与缩进**的片段（片段已渲染：`[[tscl=]]` 嵌成值）。
 - **diag** —— 三档：**errors**（悬空引用、悬空/重复/冲突的 tscl 定义、循环、孤儿、树环、未闭合标签）以退出码 2 失败；**warnings**（旧语法迁移提示、位置型引用、跨节点重复块、节点内重复行、tidref 散文 TID 核对、rules.json 违规）默认只报，仅 `--strict` 时失败；**advice**（碎片文件、重复字面值、缺入口、缺 H1、超长小节、示例误写成定义）不影响退出码。导航行、纯链接块、参数列表等样板自动忽略；单库豁免写在 `.nodekb/diag_ignore.json`（`blocks` / `lines` / `tids` / `warnings` / `advice` 五组）。
 
@@ -123,7 +124,23 @@ webui     [--host 127.0.0.1] [--port 8666]
 }
 ```
 
-工具（10 个，与 Node 版插件逐字对齐；`kb` 参数同时收库名与路径）：`kb_list`、`kb_read`（`mode` / `offset` / `limit` / `find` / `depth` / `maxlen`，超限截断 + 续读坐标）、`kb_search`（`lines` 行级命中）、`kb_diag`（三档，`format="json"` 不抛异常）、`kb_backlinks`、`kb_write`（四模式 + 四道拦截 + 写后自检）、`kb_rename`（引用重写 + 收尾自检）、`kb_init`（幂等骨架）、`kb_register`（只登记）、`kb_vcs_status`。
+工具（11 个，与 Node 版插件对齐；`kb` 参数同时收库名与路径）：
+
+| 工具            | 干什么                                                                                                                                                                                                                                                  |
+| --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `kb_list`       | 有哪些库（含绝对路径与来源）、本次调用实际命中的库；不确定传什么 `kb` 时先调它                                                                                                                                                                          |
+| `kb_read`       | `target` + `mode`（`subtree` 默认 / `node` / `toc` / `raw`）+ `maxlen`；`toc` 默认只展开两层（`depth` 可调，`0` = 只看本节点），有子节的节点会报「整支 N 字符」；另有 `offset` / `limit`（行窗）与 `find`（只回命中行，带文件行号；整串没中时按词退让）；`include_hidden: true` 才把归档节点列进目录 |
+| `kb_search`     | 中文友好检索（2-gram + 多词加权 + 少见时退化子串），返回稳定 TID、类型、源行、片段；`lines: true` 再加每节点 ≤3 条行级命中；归档节点默认不参与（`include_hidden: true` 才搜）                                                                             |
+| `kb_diag`       | 结构自检：`errors` / `warnings` / `advice` 三档；`advice` 是「还能更省」的改进建议，不影响退出码                                                                                                                                                        |
+| `kb_backlinks`  | 谁引用了它。改 TID / 删节点前先跑                                                                                                                                                                                                                       |
+| `kb_init`       | 建 `.nodekb` 骨架（幂等），默认铺出 `doc/ lessons/ todo/ index/` 与落位约定；`parts` 只要其中几个                                                                                                                                                       |
+| `kb_register`   | 把已有的库登记进**项目自己**的 `kb_registry.json`（不写全局表、不改配置）                                                                                                                                                                               |
+| `kb_write`      | 写库：`append` / `replace` / `create` / `node`（就地改写一个 `<node>` 块或 `##` 段）；写前校验、写后自检、**成功后自动快照**；写归档（隐藏）节点要显式 `allow_hidden: true`                                                              |
+| `kb_rename`     | 文件改名 + 全库引用一起改写；写前重读，别人刚改的不覆盖                                                                                                                                                                                                 |
+| `kb_hide`       | 归档 / 取消归档一个入口：`target` 归档——正文整段搬进同目录 `.hidden/` 的归档文档（放得下就复用现有文档，超 `limits.bytes` 才新建；TID 不变，未编号的段改用 `<文件TID>:archived-N`），`unhide` 按侧车记录插回原位置                                                                 |
+| `kb_vcs_status` | 内嵌 git 的最近几条快照 + 未提交改动（`count` 默认 5）；`kb_write` / `kb_rename` 成功后自动快照；git 缺失时只说明，不报错                                                                                                            |
+
+读类工具（`kb_list` / `kb_read` / `kb_search` / `kb_backlinks` / `kb_diag`）都接受 `format: "json"`：直接把算好的结构化字段给出来（`tid/source/lines/chars/hits`，diag 为 `{errors, warnings, advice, exit_code}`），Agent 不用再回头解析散文；`kb_diag` 在 json 模式下不抛异常，成败看 `exit_code`。
 
 典型流程：`kb_list` → `kb_search(kb=…, query=…)` → `kb_read(kb=…, target=…)`；沉淀知识走 `kb_init` → `kb_write` → `kb_diag`。
 

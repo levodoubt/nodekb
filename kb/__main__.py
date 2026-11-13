@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 from typing import Optional
 
-from . import commands, defs as defs_mod, write as write_mod, rename as rename_mod, scaffold as scaffold_mod
+from . import commands, defs as defs_mod, mdlib, write as write_mod, rename as rename_mod, scaffold as scaffold_mod
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -33,6 +33,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--limit", type=int, default=0, help="最多返回多少行")
     p.add_argument("--find", default="", help="只回命中行（文件行号），整串没中按词退让")
     p.add_argument("--depth", type=int, default=None, help="--toc 展开层数（默认 2）")
+    p.add_argument("--hidden", action="store_true", help="把归档（隐藏）节点也列出来（行尾标「· 隐藏」）")
     p.add_argument("--kb", default=None, help="库注册名或 .nodekb 路径（kb list 查看）")
     p.add_argument("--lib", default=None, help="技能目录或 .nodekb 路径")
 
@@ -43,6 +44,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--offset", type=int, default=0, help="跳过前 N 条命中（配合 limit 分页续读）")
     p.add_argument("--snippet", type=int, default=240, help="片段窗口字符数（保留换行/缩进）")
     p.add_argument("--lines", action="store_true", help="每个命中节点再给最多 3 条行级命中")
+    p.add_argument("--hidden", action="store_true", help="把归档（隐藏）节点也纳入检索（命中行尾标「（隐藏）」）")
     p.add_argument("--json", action="store_true")
     p.add_argument("--kb", default=None)
     p.add_argument("--lib", default=None)
@@ -60,15 +62,20 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("write", help="写库（带校验）：append / replace / create / node 四种模式")
     p.add_argument("target", help="库内相对路径（不带 .md 时自动补）或节点 TID")
-    p.add_argument("--content", required=True, help="要写入的内容（或用 --content-file）")
+    p.add_argument("--content", default=None, help="要写入的内容（或用 --content-file）")
     p.add_argument("--content-file", default=None, help="从文件读 content（- 表示 stdin）")
     p.add_argument("--mode", default="", choices=["", "append", "replace", "create", "node"])
+    p.add_argument("--allow-hidden", action="store_true",
+                   help="目标节点是归档（隐藏）节点时默认拒绝写入；确认要改归档内容才加这个开关")
     p.add_argument("--kb", default=None)
     p.add_argument("--lib", default=None)
 
-    p = sub.add_parser("rename", help="重命名文件节点并改写全库引用")
-    p.add_argument("target", help="文件节点 TID 或相对路径")
-    p.add_argument("new_name", help="新文件名（.md 可省略，只能同目录）")
+    p = sub.add_parser("rename", help="重命名文件节点并改写全库引用（--batch 批量改名）")
+    p.add_argument("target", nargs="?", default=None, help="文件节点 TID 或相对路径")
+    p.add_argument("new_name", nargs="?", default=None, help="新文件名（.md 可省略，只能同目录）")
+    p.add_argument("--batch", default=None,
+                   help="批量改名计划文件：[{\"target\":…,\"new_name\":…}]、{\"renames\":[…]} 或 [[\"a\",\"b\"],…]；"
+                        "逐条重读库执行、中途失败即停并列出已完成")
     p.add_argument("--dry-run", action="store_true", help="只报会改哪些引用，不动文件")
     p.add_argument("--json", action="store_true")
     p.add_argument("--kb", default=None)
@@ -114,6 +121,55 @@ def _read_content(args) -> str:
             return sys.stdin.read()
         return Path(args.content_file).read_text(encoding="utf-8")
     return args.content
+
+
+def _as_rel(target) -> str:
+    """`doc/a` 与 `doc/a.md` 等价（对齐 Node 版 cli.js 的 asRel：TID 原样，路径补 .md）。"""
+    t = str(target or "")
+    if not t or ":" in t:
+        return t
+    if ("/" in t or "\\" in t) and not t.lower().endswith(".md"):
+        return t + ".md"
+    return t
+
+
+def _read_rename_plan(file: str) -> list:
+    """批量改名的计划：`[{target,new_name}]` 或 `{"renames":[…]}`；也接受 `[["doc/a.md","b"]]`。"""
+    try:
+        raw = json.loads(Path(file).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as e:
+        raise ValueError(f"读不了计划文件 {file}：{e}")
+    if isinstance(raw, list):
+        lst = raw
+    elif isinstance(raw, dict) and isinstance(raw.get("renames"), list):
+        lst = raw["renames"]
+    else:
+        raise ValueError('计划文件必须是数组，或 {"renames":[…]}')
+    out = []
+    for i, it in enumerate(lst):
+        if isinstance(it, (list, tuple)):
+            target = it[0] if len(it) > 0 else None
+            new_name = it[1] if len(it) > 1 else None
+        elif isinstance(it, dict):
+            target = it.get("target") or it.get("from")
+            new_name = it.get("new_name") or it.get("to")
+        else:
+            target = new_name = None
+        if not target or not new_name:
+            raise ValueError(f"计划第 {i + 1} 项缺 target / new_name")
+        out.append({"target": str(target), "new_name": str(new_name)})
+    return out
+
+
+def _batch_error(e: Exception, reports: list, dry: bool, total: int) -> ValueError:
+    """批量中途失败：列出已完成条目，方便人工判断从哪继续（与 Node 版 cli.js batchError 同构）。"""
+    done = len(reports)
+    head = f"{'演练' if dry else '执行'}到第 {done + 1} / {total} 条失败：{e}"
+    note = ""
+    if done:
+        pairs = "、".join(f"{r.get('from')}→{r.get('to')}" for r in reports)
+        note = f"（前 {done} 条{'演练' if dry else '已落盘'}：{pairs}）"
+    return ValueError(head + note)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -176,12 +232,13 @@ def main(argv: list[str] | None = None) -> int:
             text, code = commands.cmd_read(nodes, args.target, node=args.node,
                                            raw=args.raw, as_json=args.json, toc=args.toc,
                                            maxlen=args.maxlen, offset=args.offset,
-                                           limit=args.limit, find=args.find, depth=args.depth)
+                                           limit=args.limit, find=args.find, depth=args.depth,
+                                           include_hidden=args.hidden)
         elif args.command == "search":
             text, code = commands.cmd_search(nodes, args.query, type_=args.type,
                                              limit=args.limit, as_json=args.json,
                                              offset=args.offset, snippet=args.snippet,
-                                             lines=args.lines)
+                                             lines=args.lines, include_hidden=args.hidden)
         elif args.command == "diag":
             text, code = commands.cmd_diag(nodes, problems, strict=args.strict)
         elif args.command == "backlinks":
@@ -189,13 +246,14 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "write":
             nodekb = commands.lib_dir_of(args.kb, args.lib)
             res = write_mod.write_into(nodekb, nodes, args.target,
-                                       _read_content(args), args.mode)
+                                       _read_content(args), args.mode,
+                                       allow_hidden=args.allow_hidden)
             lines = [f"已写入 {res['rel']}（{res['bytes']} 字节，mode={res['mode']}"
                      + ("，新建文件）" if res.get("created") else "）")]
             if res.get("tid"):
                 lines.append(f"节点: {res['tid']}")
             # 写后自检 + 快照（与 MCP kb_write 同构；直接解析避免 load_library 提前 autosnap）
-            from . import diag as diag_mod, advice as advice_mod, vcs, mdlib
+            from . import diag as diag_mod, advice as advice_mod, vcs
 
             fresh_problems: list = []
             fresh = mdlib.parse_library(nodekb, fresh_problems)
@@ -215,27 +273,54 @@ def main(argv: list[str] | None = None) -> int:
             text, code = "\n".join(lines), 0
         elif args.command == "rename":
             nodekb = commands.lib_dir_of(args.kb, args.lib)
-            report = rename_mod.rename_file_node(nodekb, nodes, args.target, args.new_name,
-                                                 dry_run=args.dry_run)
-            if args.json:
-                print(json.dumps(report, ensure_ascii=False, indent=2))
-                return 0
-            text, code = rename_mod.format_rename(report), 0
-            if not args.dry_run and report.get("renamed"):
-                fresh_problems: list = []
-                fresh = mdlib.parse_library(nodekb, fresh_problems)
-                defs = defs_mod.collect_defs(fresh)[0]
-                from . import diag as diag_mod, vcs
+            if args.batch:
+                plan = _read_rename_plan(args.batch)
+                if not plan:
+                    raise ValueError("计划是空的")
+                dry = args.dry_run
+                reports: list = []
+                try:
+                    for item in plan:
+                        # 逐条重新读库：前一条改过的引用就是后一条的输入
+                        fresh = mdlib.parse_library(nodekb, [])
+                        reports.append(rename_mod.rename_file_node(
+                            nodekb, fresh, _as_rel(item["target"]), item["new_name"], dry_run=dry))
+                except Exception as e:
+                    raise _batch_error(e, reports, dry, len(plan))
+                if args.json:
+                    print(json.dumps({"kb": nodekb, "dry_run": dry, "count": len(reports),
+                                      "reports": reports}, ensure_ascii=False, indent=2))
+                    return 0
+                lines = [f"{'将批量重命名' if dry else '已批量重命名'} {len(reports)} 个文件："]
+                for r in reports:
+                    extra = "（只改大小写）" if r.get("case_only") else ""
+                    refs = sum(int(x.get("count") or 0) for x in (r.get("rewritten") or []))
+                    lines.append(f"  {r['from']} → {r['to']}{extra}" + (f"  改引用 {refs} 处" if refs else ""))
+                text, code = "\n".join(lines), 0
+            else:
+                if not args.target or not args.new_name:
+                    raise ValueError("rename 需要 <目标TID|相对路径> <新文件名>（或 --batch 计划.json）")
+                report = rename_mod.rename_file_node(nodekb, nodes, _as_rel(args.target), args.new_name,
+                                                     dry_run=args.dry_run)
+                if args.json:
+                    print(json.dumps(report, ensure_ascii=False, indent=2))
+                    return 0
+                text, code = rename_mod.format_rename(report), 0
+                if not args.dry_run and report.get("renamed"):
+                    fresh_problems: list = []
+                    fresh = mdlib.parse_library(nodekb, fresh_problems)
+                    defs = defs_mod.collect_defs(fresh)[0]
+                    from . import diag as diag_mod, vcs
 
-                rep, _c = diag_mod.diag(fresh, problems=fresh_problems, lib_root=Path(nodekb), defs=defs)
-                errs = rep["errors"]
-                text += f"\n库状态: {len(fresh)} 节点，{len(errs)} error / {len(rep['warnings'])} warning"
-                for e in errs[:6]:
-                    text += f"\n  ✗ {e}"
-                if not errs:
-                    snap = vcs.maybe_autosnap(nodekb) or ""
-                    if snap:
-                        text += f"\n快照: {snap}"
+                    rep, _c = diag_mod.diag(fresh, problems=fresh_problems, lib_root=Path(nodekb), defs=defs)
+                    errs = rep["errors"]
+                    text += f"\n库状态: {len(fresh)} 节点，{len(errs)} error / {len(rep['warnings'])} warning"
+                    for e in errs[:6]:
+                        text += f"\n  ✗ {e}"
+                    if not errs:
+                        snap = vcs.maybe_autosnap(nodekb) or ""
+                        if snap:
+                            text += f"\n快照: {snap}"
         elif args.command == "dump":
             text, code = commands.cmd_dump(nodes, args.out)
         else:

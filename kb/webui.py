@@ -9,6 +9,7 @@ md 即库：只读；改文档 = 直接改 `.nodekb` 下的 md，本界面无任
   /api/read?kb=&tid=&node=1    渲染阅读视图（[[TID]] 已展开；node=1 仅单节点）
   /api/raw?kb=&tid=            节点元信息（含 source 行号）
   /api/search?kb=&q=&type=&limit=&offset=  全文检索（中文 2-gram）
+  toc/read/search 均支持 hidden=1：把归档（隐藏）节点一起读出/搜出（默认不含）。
 页面：单 HTML 内联 CSS/JS（暗色星图 + 力导向布局，零 CDN），可离线使用。
 
 运行：python -m kb webui [--host 127.0.0.1] [--port 8666]  （或 python -m kb.webui）
@@ -930,11 +931,15 @@ class _Handler(BaseHTTPRequestHandler):
             if resolved is None:
                 return self._json({"error": f"未找到节点: {tid}"}, 404)
             if path == "/api/toc":
-                return self._json({"tid": resolved, "lines": render.toc_lines(nodes, resolved)})
+                hidden = _q(q, "hidden", "0") in ("1", "true", "yes")
+                return self._json({"tid": resolved, "lines": render.toc_lines(nodes, resolved,
+                                                                             include_hidden=hidden)})
             if path == "/api/read":
                 node_only = _q(q, "node", "0") in ("1", "true", "yes")
-                text = render.render_node(nodes, resolved) if node_only \
-                    else render.render_subtree(nodes, resolved)
+                hidden = _q(q, "hidden", "0") in ("1", "true", "yes")
+                ctx = {"includeHidden": True} if hidden else None
+                text = render.render_node(nodes, resolved, ctx) if node_only \
+                    else render.render_subtree(nodes, resolved, 1, ctx)
                 info = render.node_info(nodes, resolved)
                 return self._json({"tid": resolved, "title": info["title"], "type": info["type"],
                                    "source": info["source"], "text": text})
@@ -948,7 +953,8 @@ class _Handler(BaseHTTPRequestHandler):
                 limit = min(int(_q(q, "limit", "30") or 30), 200)
                 offset = min(int(_q(q, "offset", "0") or 0), 500)
                 text, _code = commands.cmd_search(nodes, query, type_=type_, limit=limit,
-                                                  as_json=True, offset=offset)
+                                                  as_json=True, offset=offset,
+                                                  include_hidden=_q(q, "hidden", "0") in ("1", "true", "yes"))
                 return self._send(text.encode("utf-8"), "application/json; charset=utf-8")
         except Exception as e:  # 兜底：不崩 server，回 JSON 错误
             return self._json({"error": str(e)}, 500)

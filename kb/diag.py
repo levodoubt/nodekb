@@ -290,6 +290,13 @@ def diag(nodes: dict, problems: Optional[list] = None, strict: bool = False,
                     )
 
     for defn in defs.values():
+        # 归档节点里的定义：值看不见，却会改全库的渲染结果——这种「隐形开关」必须拦下
+        owner = nodes.get(defn["ownerTid"])
+        if owner is not None and owner.get("hidden"):
+            errors.append(
+                f'tscl 定义写在隐藏节点里: <tscl id="{defn["id"]}">（在 {defn["ownerTid"]}）'
+                f"——看不见的值会改全库渲染；把定义移到可见节点，或取消该节点的隐藏"
+            )
         if defn["id"] not in referenced:
             warnings.append(f"未被引用的定义: <tscl id=\"{defn['id']}\">（在 {defn['ownerTid']}）")
 
@@ -345,6 +352,8 @@ def diag(nodes: dict, problems: Optional[list] = None, strict: bool = False,
         # advice 可以被 diag_ignore.json 的 advice 规则压掉（code/tid 都命中才算）
         "advice": filter_advice(advice if isinstance(advice, list) else [], ignore["advice"]),
         "node_count": len(nodes),
+        # 归档节点数：树里不显示「x 个隐藏」，但自检摘要必须能看见，否则归档会静默膨胀
+        "hidden_count": sum(1 for n in nodes.values() if n.get("hidden")),
         "def_count": len(defs),
         "types": _type_counts(nodes),
     }

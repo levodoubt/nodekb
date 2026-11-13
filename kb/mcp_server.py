@@ -1,8 +1,8 @@
 """NodeKB MCP Server（stdio，JSON-RPC 2.0，零依赖手写）。
 
-md 即库：无持久化状态，每次调用实时解析技能目录。10 个工具（与 DSH 插件对齐）：
+md 即库：无持久化状态，每次调用实时解析技能目录。11 个工具（与 DSH 插件对齐）：
   kb_list / kb_read / kb_search / kb_diag / kb_backlinks /
-  kb_rename / kb_write / kb_init / kb_register / kb_vcs_status
+  kb_rename / kb_write / kb_hide / kb_init / kb_register / kb_vcs_status
 
 写路径有四道静默损坏拦截 + 写后自检；快照全自动（成功写入/改名/读取后），
 git 护栏保证只有目录本身叫 .nodekb 才自动提交。
@@ -18,7 +18,7 @@ import sys
 from pathlib import Path
 from typing import Optional
 
-from . import commands, defs as defs_mod, diag as diag_mod, mdlib, advice as advice_mod, vcs, write as write_mod, rename as rename_mod, scaffold as scaffold_mod
+from . import commands, defs as defs_mod, diag as diag_mod, hide as hide_mod, mdlib, advice as advice_mod, vcs, write as write_mod, rename as rename_mod, scaffold as scaffold_mod
 
 
 def _locate(kb: Optional[str]) -> tuple[str, dict, list]:
@@ -67,6 +67,7 @@ def _tools() -> list[dict]:
                     "limit": {"type": "integer", "description": "最多返回多少行（1 起算窗口长度）。不传 = 到末尾（仍受 maxlen 约束）。"},
                     "find": {"type": "string", "description": "只找这个词，返回命中行（文件行号 + 行文本，最多 20 处），不返回正文。整串没中时按词退让（每个词都要出现、不限顺序）。"},
                     "depth": {"type": "integer", "description": "mode=toc 时往下展开几层，默认 2；0 = 只列本节点。有子节的节点会报「整支 N 字符」。"},
+                    "include_hidden": {"type": "boolean", "description": "是否读取归档节点：默认 false。始终可以按 TID 直接读归档节点。"},
                 },
                 "required": ["target"],
             },
@@ -85,6 +86,7 @@ def _tools() -> list[dict]:
                     "offset": {"type": "integer", "description": "跳过前 N 条，用于翻页。"},
                     "snippet": {"type": "integer", "description": "命中片段窗口字符数，默认 240。"},
                     "lines": {"type": "boolean", "description": "每个命中节点再给最多 3 条行级命中（文件行号 + 该行文本）。默认关闭。"},
+                    "include_hidden": {"type": "boolean", "description": "是否搜索归档节点：默认 false。"},
                 },
                 "required": ["query"],
             },
@@ -138,9 +140,22 @@ def _tools() -> list[dict]:
                     "content": {"type": "string", "description": "要写入的 Markdown。node 模式下是节点正文。CRLF 会归一成 LF、落盘按原文件的换行写回。"},
                     "mode": {"type": "string", "enum": ["append", "replace", "create", "node"],
                              "description": "默认：路径→append，TID→node。create 遇到已存在会报错，避免覆盖。"},
+                    "allow_hidden": {"type": "boolean", "description": "要改归档内容才传 true，否则默认拒绝写入。"},
                     "kb": kb_param,
                 },
                 "required": ["target", "content"],
+            },
+        },
+        {
+            "name": "kb_hide",
+            "description": "把节点归档（隐藏）或取消归档：传 target 归档，传 unhide 恢复。用来处理「做完但还有留档价值」的东西；彻底不要就用删除，别归档。",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target": {"type": "string", "description": "要归档的节点：TID（文件、`##` 段节点、`<node>` 显式节点都可以）或库内相对路径（.md）。"},
+                    "unhide": {"type": "string", "description": "反向操作：要取消归档的节点（TID 或 .md 路径），把隐藏节点恢复可见。与 target 二选一。"},
+                    "kb": kb_param,
+                },
             },
         },
         {
@@ -230,6 +245,7 @@ def _call_kb_read(args: dict) -> dict:
         "limit": int(args.get("limit") or 0),
         "find": args.get("find") or "",
         "depth": args.get("depth"),
+        "include_hidden": bool(args.get("include_hidden")),
         "defs": defs, "lib_root": nodekb,
     }
     res = commands.read(nodes, target, opts)
@@ -266,6 +282,7 @@ def _call_kb_search(args: dict) -> dict:
         snippet=int(args.get("snippet", 240)),
         defs=defs, lib_root=nodekb,
         lines=bool(args.get("lines")),
+        include_hidden=bool(args.get("include_hidden")),
     )
     body = commands.format_search(args.get("query", ""), result)
     if result["total"] > result["count"]:
@@ -319,7 +336,8 @@ def _post_write_check(nodekb: str, kb_name: Optional[str]) -> tuple[int, int, li
 def _call_kb_write(args: dict) -> dict:
     nodekb, nodes, problems = _locate(args.get("kb"))
     res = write_mod.write_into(nodekb, nodes, str(args.get("target") or ""),
-                               str(args.get("content") or ""), str(args.get("mode") or ""))
+                               str(args.get("content") or ""), str(args.get("mode") or ""),
+                               allow_hidden=bool(args.get("allow_hidden")))
     errs, warns, errors, warnings, snap = _post_write_check(nodekb, args.get("kb"))
     lines = [f"已写入 {res['rel']}（{res['bytes']} 字节，mode={res['mode']}" + ("，新建文件）" if res.get("created") else "）")]
     if res.get("tid"):
@@ -342,6 +360,61 @@ def _node_count(nodekb: str) -> int:
         return len(mdlib.parse_library(nodekb, []))
     except Exception:
         return 0
+
+
+def _hide_check(nodekb: str) -> tuple:
+    """归档/恢复后的统一编排：重解析 → diag → errors>0 不快照（与 kb_hide 工具契约一致）。"""
+    errors: list = []
+    warnings: list = []
+    try:
+        problems: list = []
+        nodes = mdlib.parse_library(nodekb, problems)
+        defs, def_problems = defs_mod.collect_defs(nodes)
+        report, _code = diag_mod.diag(nodes, problems=problems, lib_root=Path(nodekb), defs=defs,
+                                      def_problems=def_problems)
+        errors = report["errors"]
+        warnings = report["warnings"]
+        errs, warns = len(errors), len(warnings)
+        snap = "" if errs else (vcs.maybe_autosnap(nodekb) or "")
+        return errs, warns, errors, warnings, snap, report
+    except Exception as e:  # 归档后解析失败也算 error
+        return 1, 0, [f"归档后解析失败: {e}"], [], "", {"node_count": 0}
+
+
+def _call_kb_hide(args: dict) -> dict:
+    unhide = str(args.get("unhide") or "").strip()
+    target = str(args.get("target") or "").strip()
+    if not unhide and not target:
+        raise ValueError("没有参数：要归档传 target，要恢复传 unhide。")
+    if unhide and target:
+        raise ValueError("target 与 unhide 只能给一个：target 归档，unhide 恢复。")
+    hidden = not unhide
+    nodekb, nodes, _problems = _locate(args.get("kb"))
+    res = hide_mod.set_hidden(nodekb, nodes, unhide or target, hidden)
+    # 改标记后立刻重开解析，把「归档之后库还健康吗」当场答回来
+    errs, warns, errors, warnings, snap, report = _hide_check(nodekb)
+    lines = [f"{'已归档' if hidden else '已恢复'}: {res['tid']}（{res['rel']}，{res['kind']}）"]
+    if res.get("archived_to"):
+        lines.append(f"归档文档: {res['archived_to']}{'（新建）' if res.get('created') else ''}")
+    if res.get("moved"):
+        lines.append(f"移动: {res['moved']}")
+    if res.get("renamed"):
+        rn = res["renamed"]
+        lines.append(f"TID 已改: {rn['from']} → {rn['to']}（段标题没有编号，位置序号会与后移的段冲突；想固定 TID 就给标题加个编号）")
+    if res.get("oversize"):
+        ov = res["oversize"]
+        lines.append(f"超出上限: 这条正文本身 {ov['bytes']} 字节 > 该目录上限 {ov['limit']} 字节，已单独成文；单条不能拆（拆开就不是同一个节点），kb_diag 会对这份归档文档报体积 warning")
+    if snap:
+        lines.append(f"快照: {snap}")
+    elif errs:
+        lines.append("未快照：归档后自检有 error，修好后的下一次改动会一并快照")
+    lines.append(f"库状态: {report.get('node_count', '?')} 节点，hidden {report.get('hidden_count', '?')}，{errs} error / {warns} warning")
+    if errors:
+        lines.append("需要修:\n" + "\n".join("  ✗ " + e for e in errors[:6]))
+    if warnings:
+        lines.append("提示:\n" + "\n".join("  ! " + w for w in warnings[:4]))
+    return _structured(args, {"text": "\n".join(lines), "tid": res["tid"], "path": res["rel"],
+                              "hidden": hidden, "snapshot": snap, "errors": errs})
 
 
 def _call_kb_rename(args: dict) -> dict:
@@ -459,6 +532,8 @@ def _call_tool(params: dict) -> dict:
             return _call_kb_backlinks(args)
         if name == "kb_write":
             return _call_kb_write(args)
+        if name == "kb_hide":
+            return _call_kb_hide(args)
         if name == "kb_rename":
             return _call_kb_rename(args)
         if name == "kb_init":

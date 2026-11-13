@@ -3,10 +3,14 @@
 库根 = 技能文件夹下 `.nodekb/`，递归解析其内全部 md。模型统一：
 - 文件夹 → 节点（type=文件夹名，parent=父文件夹）
 - md 文件 → 文件节点（tid=`{文件夹tid}:{文件名}`，parent=所在文件夹）
-- `<node name="X" parent="Y" type="Z">文本</node>` 显式节点，缺省 parent 由**结构**决定：
+- `<node name="X" parent="Y" type="Z" hidden="true">文本</node>` 显式节点，缺省 parent 由**结构**决定：
   顶层平铺的显式节点挂**文件节点**（彼此并列兄弟）；写进另一个 `<node>` 里的挂**外层节点**
+  `hidden="true"` = 归档/隐藏节点：保留 TID（可按 TID 读），但不进目录、检索、图
 - 非节点文本按最近 `##` H2 拆分为隐式段节点：tid=`{文件tid}:{章节号}`，
   parent **恒为文件节点**（1.5.7；段边界只认 #/##，### 及更深不建节点）
+  段节点用标题后缀 `## 标题 {hidden}` 标记隐藏（后缀不进标题、不参与 section_tid）
+- 文件级隐藏：把文件移进同目录的 `.hidden/`。文件 TID 不变，整支节点标记隐藏；
+  `.hidden/` 里的子目录不解析（保持扁平）
 - `<tscl>` 定义块内不做结构解析（宏体可含任意 md）；围栏内一律原文
 
 所有文本皆节点；content 为原文（含三种引用），渲染层展开。
@@ -48,7 +52,43 @@ def _new_node(tid, title, type_, parent, sort, source, content=None, kind="node"
         # content 里已去掉 H1 / <node> 标签行，行号不能靠数 content 算出来。
         "lines": [],
         "source": source, "kind": kind,
+        # hidden_self = 节点自己带标记；hidden = 生效值（自身或任一祖先带标记）。
+        "hidden": False, "hidden_self": False,
     }
+
+
+def _hidden_attr(v) -> bool:
+    """hidden="true"/"1"/"yes"/"on" 为真；缺省与 "false"/"0" 为假。"""
+    s = ("" if v is None else str(v)).strip().lower()
+    return s in ("true", "1", "yes", "on")
+
+
+# 段标题的隐藏后缀：`## 已归档 {hidden}`
+HIDDEN_SUFFIX = re.compile(r"\s*\{hidden\}\s*$", re.I)
+
+
+def _resolve_hidden(nodes) -> None:
+    """把 hidden_self 沿 parent 链解析成生效值（父隐藏 → 整支隐藏，可逆）。"""
+    lst = list(nodes.values()) if isinstance(nodes, dict) else list(nodes)
+    by_tid = {n["tid"]: n for n in lst}
+    memo: dict[str, bool] = {}
+
+    def eff(tid: str, guard: set) -> bool:
+        if tid in memo:
+            return memo[tid]
+        n = by_tid.get(tid)
+        if not n:
+            return False
+        if tid in guard:  # 树环：diag 会单独报，这里别递归死
+            return bool(n.get("hidden_self"))
+        guard.add(tid)
+        parent = eff(n["parent_tid"], guard) if n.get("parent_tid") else False
+        v = bool(n.get("hidden_self")) or parent
+        memo[tid] = v
+        return v
+
+    for n in lst:
+        n["hidden"] = eff(n["tid"], set())
 
 
 def _push_line(node: dict, line: str, lineno: int) -> None:
@@ -112,6 +152,7 @@ def parse_file(path: Path, file_tid: str, folder_type: str, parent_tid: str,
             float(lineno), f"{rel}#L{lineno}",
         )
         n["content_line"] = lineno + 1
+        n["hidden_self"] = _hidden_attr(attrs.get("hidden"))
         nodes.append(n)
         gt = line.find(">")
         rest = line[gt + 1:] if gt >= 0 else ""
@@ -162,6 +203,10 @@ def parse_file(path: Path, file_tid: str, folder_type: str, parent_tid: str,
         if m2:
             sec_index += 1
             title = m2.group(1).strip() or "(unnamed)"
+            # `{hidden}` 先剥掉再算 TID：否则加/去掉标记会改段 TID，引用全失配
+            hidden = bool(HIDDEN_SUFFIX.search(title))
+            if hidden:
+                title = HIDDEN_SUFFIX.sub("", title).strip() or "(unnamed)"
             tid = section_tid(file_tid, title, sec_index)
             # 小节的父节点一律是**文件节点**：挂到显式节点会让
             # 「按 ## 组织 + 一堆具名锚点」的文件长出怪链
@@ -169,6 +214,7 @@ def parse_file(path: Path, file_tid: str, folder_type: str, parent_tid: str,
                                  f"{rel}#L{lineno}", kind="section")
             sec_node["positional"] = True  # 位置型段落 TID：插章节就漂移，不可作引用/检索句柄
             sec_node["content_line"] = lineno + 1
+            sec_node["hidden_self"] = hidden
             nodes.append(sec_node)
             continue
         _push_line(sec_node or file_node, line, lineno)
@@ -195,6 +241,7 @@ def parse_file(path: Path, file_tid: str, folder_type: str, parent_tid: str,
         # 行号表跟着正文一起裁剪（前导 + 尾部空行都掉），保持逐行对齐
         kept = 0 if n["content"] == "" else len(n["content"].split("\n"))
         n["lines"] = n["lines"][lead_lines:lead_lines + kept]
+    _resolve_hidden(nodes)
     return nodes
 
 
@@ -223,14 +270,21 @@ def parse_library(lib_dir: str, problems: Optional[list] = None) -> dict[str, di
         problems.append(f"重复 TID: {tid}（{what} 冲突，已跳过）")
 
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(d for d in dirnames if not d.startswith("."))  # 跳过点目录，排序对齐 DFS
+        # 跳过 .git 等点目录；唯独 `.hidden/` 要进去（文件级归档：文件照解析、整支标记隐藏）
+        dirnames[:] = sorted(d for d in dirnames if d == ".hidden" or not d.startswith("."))
         d = Path(dirpath)
-        rel = d.relative_to(root).parts
+        rel_all = d.relative_to(root).parts
+        # `.hidden/` 里的更深子目录不解析：文件级归档保持扁平，规则好记
+        if ".hidden" in rel_all[:-1]:
+            continue
+        hidden_branch = bool(rel_all) and rel_all[-1] == ".hidden"
+        # `.hidden/` 不建文件夹节点、也不进 rel_parts：里面的文件 TID 与原地时一致
+        rel = tuple(p for p in rel_all if p != ".hidden")
         folder_tid = _folder_tid(rel)
         folder_type = parse.slugify(rel[-1]) if rel else "root"
         parent_tid = _folder_tid(rel[:-1])
         skip_files = False
-        if folder_tid != ROOT_TID:
+        if folder_tid != ROOT_TID and not hidden_branch:
             if folder_tid in nodes:
                 duplicate(folder_tid, f"文件夹 {d}")
                 skip_files = True  # 本层文件跳过，子目录照走
@@ -247,7 +301,11 @@ def parse_library(lib_dir: str, problems: Optional[list] = None) -> dict[str, di
                 if node["tid"] in nodes:
                     duplicate(node["tid"], md.name)
                     continue
+                if hidden_branch:
+                    node["hidden_self"] = True
                 nodes[node["tid"]] = node
+    # 文件级隐藏是「解析后再标记」的，跨文件的父链要在这里统一再解一次
+    _resolve_hidden(nodes)
     return nodes
 
 
