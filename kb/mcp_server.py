@@ -140,7 +140,7 @@ def _tools() -> list[dict]:
                     "content": {"type": "string", "description": "要写入的 Markdown。node 模式下是节点正文。CRLF 会归一成 LF、落盘按原文件的换行写回。"},
                     "mode": {"type": "string", "enum": ["append", "replace", "create", "node"],
                              "description": "默认：路径→append，TID→node。create 遇到已存在会报错，避免覆盖。"},
-                    "allow_hidden": {"type": "boolean", "description": "要改归档内容才传 true，否则默认拒绝写入。"},
+                    "allow_hidden": {"type": "boolean", "description": "要改归档（隐藏）内容才传 true：按 TID 写归档节点、或按路径写进 .hidden/ 目录，都默认拒绝。"},
                     "kb": kb_param,
                 },
                 "required": ["target", "content"],
@@ -148,12 +148,12 @@ def _tools() -> list[dict]:
         },
         {
             "name": "kb_hide",
-            "description": "把节点归档（隐藏）或取消归档：传 target 归档，传 unhide 恢复。用来处理「做完但还有留档价值」的东西；彻底不要就用删除，别归档。",
+            "description": "把节点归档（隐藏）或取消归档：传 target 归档，传 unhide 恢复。文件/文件夹整份搬进同目录 .hidden/（文件夹是整棵搬，TID 与引用都不变）；段/<node> 正文搬进 .hidden/ 的归档文档。用来处理「做完但还有留档价值」的东西；彻底不要就用删除，别归档。",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "target": {"type": "string", "description": "要归档的节点：TID（文件、`##` 段节点、`<node>` 显式节点都可以）或库内相对路径（.md）。"},
-                    "unhide": {"type": "string", "description": "反向操作：要取消归档的节点（TID 或 .md 路径），把隐藏节点恢复可见。与 target 二选一。"},
+                    "target": {"type": "string", "description": "要归档的节点：TID（文件、文件夹、`##` 段节点、`<node>` 显式节点都可以）或库内相对路径（.md 或目录）。"},
+                    "unhide": {"type": "string", "description": "反向操作：要取消归档的节点（TID 或路径），把隐藏节点恢复可见。文件夹可以传原路径，也可以传归档后的 `.hidden/` 位置。与 target 二选一。"},
                     "kb": kb_param,
                 },
             },

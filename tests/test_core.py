@@ -855,6 +855,112 @@ class TestHide(unittest.TestCase):
         self.assertEqual(res["tid"], "doc:01:1")
 
 
+class TestHideFolder(unittest.TestCase):
+    """目录级归档：整个子目录搬进 .hidden/<目录名>/，TID 与引用都不变。"""
+
+    def _lib(self) -> str:
+        tmp = Path(tempfile.mkdtemp())
+        h = tmp / ".nodekb" / "handover"
+        (h / "sub" / ".hidden").mkdir(parents=True)
+        (h / "sub" / "plans" / "2025").mkdir(parents=True)
+        (h / "README.md").write_text("# 交接\n\n导航。\n", encoding="utf-8")
+        (h / "sub" / "00-main.md").write_text("# 主\n\n甲。\n", encoding="utf-8")
+        (h / "sub" / ".hidden" / "old.md").write_text("# 旧\n\n乙。\n", encoding="utf-8")
+        (h / "sub" / "plans" / "2025" / "x.md").write_text("# X\n\n丙。\n", encoding="utf-8")
+        return str(tmp)
+
+    def test_archive_keeps_tids_and_restores(self):
+        tmp = self._lib()
+        nodekb = str(Path(tmp) / ".nodekb")
+        before = set(parse(tmp))
+        self.assertIn("handover:sub:old", before)  # 目录里自带的文件级归档
+        res = hide_mod.set_hidden(nodekb, parse(tmp), "handover:sub", True)
+        self.assertEqual(res["kind"], "folder")
+        self.assertTrue(res["hidden"])
+        self.assertTrue((Path(nodekb) / "handover" / ".hidden" / "sub" / "00-main.md").exists())
+        nodes = parse(tmp)
+        self.assertEqual(set(nodes), before)  # TID 一个不少
+        for tid in ("handover:sub", "handover:sub:00-main", "handover:sub:old",
+                    "handover:sub:plans", "handover:sub:plans:2025", "handover:sub:plans:2025:x"):
+            self.assertTrue(nodes[tid]["hidden_self"], tid)
+            self.assertTrue(nodes[tid]["hidden"], tid)
+        para = mdlib.parse_library(nodekb, [])
+        self.assertEqual(sum(1 for n in para.values() if n.get("hidden")), 6)
+        toc = "\n".join(render.toc_lines(para, "handover"))
+        self.assertNotIn("sub", toc)
+        toc_h = "\n".join(render.toc_lines(para, "handover", include_hidden=True))
+        self.assertIn("handover:sub", toc_h)
+        res2 = hide_mod.set_hidden(nodekb, parse(tmp), "handover:sub", False)
+        self.assertFalse(res2["hidden"])
+        self.assertTrue((Path(nodekb) / "handover" / "sub" / "00-main.md").exists())
+        self.assertTrue((Path(nodekb) / "handover" / "sub" / ".hidden" / "old.md").exists())  # 内部归档原样
+        nodes2 = parse(tmp)
+        self.assertEqual(sum(1 for n in nodes2.values() if n.get("hidden")), 1)
+
+    def test_path_target_and_inner_restore_rejected(self):
+        tmp = self._lib()
+        nodekb = str(Path(tmp) / ".nodekb")
+        res = hide_mod.set_hidden(nodekb, parse(tmp), "handover/sub", True)  # 路径也能定位文件夹
+        self.assertEqual(res["kind"], "folder")
+        with self.assertRaisesRegex(ValueError, "在归档目录内部"):
+            hide_mod.set_hidden(nodekb, parse(tmp), "handover:sub:plans", False)
+        with self.assertRaisesRegex(ValueError, "已经属于归档内容"):
+            hide_mod.set_hidden(nodekb, parse(tmp), "handover:sub:plans", True)
+
+    def test_nested_folder_archive(self):
+        tmp = self._lib()
+        nodekb = str(Path(tmp) / ".nodekb")
+        res = hide_mod.set_hidden(nodekb, parse(tmp), "handover:sub:plans:2025", True)
+        self.assertTrue(res["hidden"])
+        self.assertTrue((Path(nodekb) / "handover" / "sub" / "plans" / ".hidden" / "2025" / "x.md").exists())
+        nodes = parse(tmp)
+        self.assertIn("handover:sub:plans:2025:x", nodes)
+        self.assertTrue(nodes["handover:sub:plans:2025"]["hidden_self"])
+        self.assertFalse(nodes["handover:sub"]["hidden"])
+        hide_mod.set_hidden(nodekb, parse(tmp), "handover:sub:plans:2025", False)
+        self.assertTrue((Path(nodekb) / "handover" / "sub" / "plans" / "2025" / "x.md").exists())
+
+    def test_restore_by_original_path(self):
+        tmp = self._lib()
+        nodekb = str(Path(tmp) / ".nodekb")
+        hide_mod.set_hidden(nodekb, parse(tmp), "handover:sub", True)
+        res = hide_mod.set_hidden(nodekb, parse(tmp), "handover/sub", False)  # 直觉路径也能恢复
+        self.assertEqual(res["kind"], "folder")
+        self.assertFalse(res["hidden"])
+        self.assertTrue((Path(nodekb) / "handover" / "sub" / "00-main.md").exists())
+
+    def test_nested_hidden_restore_rejected(self):
+        tmp = self._lib()
+        nodekb = str(Path(tmp) / ".nodekb")
+        hide_mod.set_hidden(nodekb, parse(tmp), "handover:sub:plans:2025", True)
+        hide_mod.set_hidden(nodekb, parse(tmp), "handover:sub:plans", True)  # 外层再归档，内层被套两层
+        self.assertTrue(
+            (Path(nodekb) / "handover" / "sub" / ".hidden" / "plans" / ".hidden" / "2025" / "x.md").exists()
+        )
+        with self.assertRaisesRegex(ValueError, "在归档目录内部"):
+            hide_mod.set_hidden(nodekb, parse(tmp), "handover:sub:plans:2025", False)
+
+    def test_same_name_collision_rejected(self):
+        tmp = self._lib()
+        nodekb = str(Path(tmp) / ".nodekb")
+        # 归档目录里已经有同名的非 md 条目（解析器不认，但搬过去会撞名）
+        hd = Path(nodekb) / "handover" / ".hidden"
+        hd.mkdir(parents=True)
+        (hd / "sub").write_text("x", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "同名目录"):
+            hide_mod.set_hidden(nodekb, parse(tmp), "handover:sub", True)
+
+    def test_write_into_archive_needs_allow_hidden(self):
+        tmp = self._lib()
+        nodekb = str(Path(tmp) / ".nodekb")
+        hide_mod.set_hidden(nodekb, parse(tmp), "handover:sub", True)
+        with self.assertRaisesRegex(ValueError, "allow_hidden"):
+            write_mod.write_into(nodekb, parse(tmp), "handover/.hidden/sub/00-main.md", "补一句。", "append")
+        res = write_mod.write_into(nodekb, parse(tmp), "handover/.hidden/sub/00-main.md", "补一句。", "append",
+                                   allow_hidden=True)
+        self.assertEqual(res["mode"], "append")
+
+
 class TestHideTool(unittest.TestCase):
     def test_kb_hide_mutual_exclusion(self):
         tmp = make_lib({"01.md": "# F\n"})

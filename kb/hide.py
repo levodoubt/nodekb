@@ -1,8 +1,10 @@
 """hide —— 把节点「归档」（移进同目录的 `.hidden/`）或取消归档。
 
 归档的语义是「留档但不陈列」：TID 与父节点不变，引用不悬空，只是默认不进目录/检索/图。
-落地方式分两类：
+落地方式分三类：
   - 文件节点：整份 md 移进 / 移出同目录的 `.hidden/`（TID 天然不变）。
+  - 文件夹节点：整个子目录移进 / 移出同目录的 `.hidden/<目录名>/`（整棵搬，TID 与引用都不变；
+    目录节点在 `.hidden/` 里按原路径补建）。
   - `##` 段节点与 `<node>` 显式节点：把正文从原文件里**搬走**，写进同目录 `.hidden/`
     的归档文档。落盘形态是显式节点 `<node name="原TID" parent="原父" hidden="true">`，
     所以 TID 与父子关系都保住；恢复时按 `.hidden/.archive.json` 里记的原文件与锚点插回去。
@@ -535,15 +537,72 @@ def _toggle_file(nodekb: str, node: dict, hidden: bool) -> dict:
     }
 
 
+def _origin_of(abs_: str) -> str:
+    """目录当前所在位置的原位置：…/.hidden/<名字> → …/<名字>；不在归档里就返回自身。"""
+    dir_ = os.path.dirname(abs_)
+    if os.path.basename(dir_) != ".hidden":
+        return abs_
+    return os.path.join(os.path.dirname(dir_), os.path.basename(abs_))
+
+
+def _hidden_depth(nodekb: str, abs_: str) -> int:
+    """从库根到 abs_ 之间有几层 .hidden（>1 说明它被套在别的归档目录里）。"""
+    rel = os.path.relpath(os.path.normpath(abs_), os.path.normpath(nodekb))
+    return sum(1 for seg in rel.split(os.sep) if seg == ".hidden")
+
+
+def _toggle_folder(nodekb: str, node: dict, hidden: bool) -> dict:
+    """文件夹节点：整个目录移进 / 移出同目录的 `.hidden/`（整棵搬，TID 不变）。"""
+    if not node.get("dir"):
+        _fail(f"「{node['tid']}」没有目录路径信息，无法做目录级归档")
+    abs_ = os.path.normpath(str(node["dir"]))
+    if abs_ == os.path.normpath(nodekb):
+        _fail("库根目录不能归档")
+    if not os.path.isdir(abs_):
+        _fail(f"目录不存在: {_rel_of(nodekb, abs_)}")
+    dir_ = os.path.dirname(abs_)
+    name = os.path.basename(abs_)
+    in_archive = os.path.basename(dir_) == ".hidden"
+    if hidden:
+        if node.get("hidden_self"):
+            _fail(f"「{node['tid']}」已经属于归档内容（在 .hidden/ 目录里）")
+        if node.get("hidden"):
+            _fail(f"「{node['tid']}」因为父节点隐藏而不可见；要把它单独归档，先取消父节点的隐藏")
+        dest = os.path.join(dir_, ".hidden", name)
+        if os.path.exists(dest):
+            _fail(f"归档目录里已有同名目录: {_rel_of(nodekb, dest)}（先手动处理，避免覆盖）")
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        os.rename(abs_, dest)
+        return {
+            "rel": _rel_of(nodekb, dest), "abs": dest, "tid": node["tid"], "kind": "folder",
+            "hidden": True, "moved": f"{_rel_of(nodekb, abs_)} → {_rel_of(nodekb, dest)}",
+        }
+    if not node.get("hidden_self"):
+        _fail(f"「{node['tid']}」不在 .hidden/ 里；它若不可见是被父节点带隐藏的，先取消父节点")
+    # 直接父目录是 .hidden/ 之外，路径上还套着别的 .hidden/ 也算「在归档内部」：
+    # 先归档 plans/2025 再归档 plans 时，内层会落在 …/.hidden/plans/.hidden/2025。
+    if not in_archive or _hidden_depth(nodekb, abs_) > 1:
+        _fail(f"「{node['tid']}」在归档目录内部，不能单独恢复；先恢复外层目录")
+    dest = os.path.join(os.path.dirname(dir_), name)
+    if os.path.exists(dest):
+        _fail(f"上级目录已有同名目录: {_rel_of(nodekb, dest)}（先手动处理，避免覆盖）")
+    os.rename(abs_, dest)
+    return {
+        "rel": _rel_of(nodekb, dest), "abs": dest, "tid": node["tid"], "kind": "folder",
+        "hidden": False, "moved": f"{_rel_of(nodekb, abs_)} → {_rel_of(nodekb, dest)}",
+    }
+
+
 def set_hidden(nodekb: str, nodes: dict, target: str, hidden: bool) -> dict:
     """归档（hidden=True）/ 恢复（hidden=False）一个节点。
 
-    target：节点 TID（文件 / 段 / `<node>` 均可），或库内相对路径。
+    target：节点 TID（文件 / 文件夹 / 段 / `<node>` 均可），或库内相对路径
+    （文件夹恢复时原位置与归档后的 `.hidden/…` 位置都认）。
     返回 {rel, abs, tid, kind, hidden, moved?/archived_to?, created?, renamed?, oversize?}。
     """
     t = str(target or "").strip()
     if not t:
-        _fail("target 必填：节点 TID（文件、`##` 段、`<node>` 都可以），或库内相对路径（.md）")
+        _fail("target 必填：节点 TID（文件、文件夹、`##` 段、`<node>` 都可以），或库内相对路径（.md / 目录）")
     node = nodes.get(t)
     if not node:
         looks_path = bool(re.search(r"\.md$", t, re.I)) or "/" in t or "\\" in t
@@ -553,12 +612,16 @@ def set_hidden(nodekb: str, nodes: dict, target: str, hidden: bool) -> dict:
         node = next((n for n in nodes.values()
                      if n["kind"] == "file" and os.path.normpath(_file_of(n)) == os.path.normpath(abs_)), None)
         if not node:
-            _fail(f"库里没有这个文件节点: {_rel_of(nodekb, abs_)}")
-    if node["kind"] in ("folder", "root"):
-        _fail(
-            f"「{node['tid']}」是{'库根' if node['kind'] == 'root' else '文件夹'}节点，不能单独归档；"
-            f"归档里面的文件（搬进 .hidden/）或段/<node> 即可"
-        )
+            node = next((n for n in nodes.values()
+                         if n["kind"] == "folder" and n.get("dir")
+                         and (os.path.normpath(str(n["dir"])) == os.path.normpath(abs_)
+                              or _origin_of(os.path.normpath(str(n["dir"]))) == os.path.normpath(abs_))), None)
+        if not node:
+            _fail(f"库里没有这个文件/目录节点: {_rel_of(nodekb, abs_)}")
+    if node["kind"] == "root" or node["tid"] == mdlib.ROOT_TID:
+        _fail("「root」是库根节点，不能归档")
+    if node["kind"] == "folder":
+        return _toggle_folder(nodekb, node, hidden)
     if node["kind"] == "file":
         if hidden and node.get("hidden_self"):
             _fail(f"「{node['tid']}」已经是归档文件（就在 .hidden/ 里）")

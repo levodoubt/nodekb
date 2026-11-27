@@ -9,8 +9,10 @@
 - 非节点文本按最近 `##` H2 拆分为隐式段节点：tid=`{文件tid}:{章节号}`，
   parent **恒为文件节点**（1.5.7；段边界只认 #/##，### 及更深不建节点）
   段节点用标题后缀 `## 标题 {hidden}` 标记隐藏（后缀不进标题、不参与 section_tid）
-- 文件级隐藏：把文件移进同目录的 `.hidden/`。文件 TID 不变，整支节点标记隐藏；
-  `.hidden/` 里的子目录不解析（保持扁平）
+- 文件级隐藏：把文件移进同目录的 `.hidden/`。文件 TID 不变，整支节点标记隐藏
+- 目录级归档：把整个子目录移进同目录的 `.hidden/<目录名>/`。目录节点在 `.hidden/` 里
+  按原路径补建（hidden_self=True，dir 记物理位置），整棵子树照常解析、TID 不变；
+  归档目录里再嵌的 `.hidden/` 按同一套规则处理（里面的文件仍是文件级归档）
 - `<tscl>` 定义块内不做结构解析（宏体可含任意 md）；围栏内一律原文
 
 所有文本皆节点；content 为原文（含三种引用），渲染层展开。
@@ -20,7 +22,6 @@
 
 from __future__ import annotations
 
-import os
 import re
 from pathlib import Path
 from typing import Optional
@@ -263,47 +264,74 @@ def parse_library(lib_dir: str, problems: Optional[list] = None) -> dict[str, di
     nodes: dict[str, dict] = {
         ROOT_TID: _new_node(ROOT_TID, ".nodekb", "root", None, 0.0, "", content="", kind="folder"),
     }
+    nodes[ROOT_TID]["dir"] = str(root)
 
     def duplicate(tid: str, what: str) -> None:
         if problems is None:
             raise ValueError(f"重复 TID: {tid}（{what} 与现有节点冲突）")
         problems.append(f"重复 TID: {tid}（{what} 冲突，已跳过）")
 
-    for dirpath, dirnames, filenames in os.walk(root):
-        # 跳过 .git 等点目录；唯独 `.hidden/` 要进去（文件级归档：文件照解析、整支标记隐藏）
-        dirnames[:] = sorted(d for d in dirnames if d == ".hidden" or not d.startswith("."))
-        d = Path(dirpath)
-        rel_all = d.relative_to(root).parts
-        # `.hidden/` 里的更深子目录不解析：文件级归档保持扁平，规则好记
-        if ".hidden" in rel_all[:-1]:
-            continue
-        hidden_branch = bool(rel_all) and rel_all[-1] == ".hidden"
-        # `.hidden/` 不建文件夹节点、也不进 rel_parts：里面的文件 TID 与原地时一致
-        rel = tuple(p for p in rel_all if p != ".hidden")
-        folder_tid = _folder_tid(rel)
-        folder_type = parse.slugify(rel[-1]) if rel else "root"
-        parent_tid = _folder_tid(rel[:-1])
+    def walk(d: Path, rel_parts: tuple[str, ...], hidden_file: bool = False) -> None:
+        folder_tid = _folder_tid(rel_parts)
+        folder_type = parse.slugify(rel_parts[-1]) if rel_parts else "root"
+        parent_tid = _folder_tid(rel_parts[:-1])
         skip_files = False
-        if folder_tid != ROOT_TID and not hidden_branch:
+        # 进 `.hidden/` 时不建文件夹节点：它跟父目录是同一层（文件 TID 保持不变）。
+        # 但 `.hidden/` 底下的子目录是「整目录归档」，由下面的目录循环按原路径补建节点。
+        if folder_tid != ROOT_TID and not hidden_file:
             if folder_tid in nodes:
                 duplicate(folder_tid, f"文件夹 {d}")
-                skip_files = True  # 本层文件跳过，子目录照走
+                skip_files = True  # 与旧实现一致：本层文件跳过，子目录照走
             else:
-                nodes[folder_tid] = _new_node(folder_tid, rel[-1], folder_type, parent_tid,
-                                              float(len(rel)), "", content="", kind="folder")
-        if skip_files:
-            continue
-        for name in sorted(f for f in filenames if f.endswith(".md")):
+                folder = _new_node(folder_tid, rel_parts[-1], folder_type, parent_tid,
+                                   float(len(rel_parts)), "", content="", kind="folder")
+                folder["dir"] = str(d)  # 物理位置：目录归档/恢复要按它搬
+                nodes[folder_tid] = folder
+        try:
+            entries = sorted(d.iterdir(), key=lambda p: p.name)
+        except OSError:
+            return
+        # 跳过 .git 等点目录；唯独 `.hidden/` 要进去（文件级归档：文件照解析、整支标记隐藏）
+        dirs = [e.name for e in entries
+                if e.is_dir() and (not e.name.startswith(".") or e.name == ".hidden")]
+        files = [e.name for e in entries if e.is_file()]
+        for name in [] if skip_files else files:
+            if not name.endswith(".md"):
+                continue
             md = d / name
             stem = parse.slugify(Path(name).stem)
             file_tid = f"{folder_tid}:{stem}" if folder_tid != ROOT_TID else stem
             for node in parse_file(md, file_tid, folder_type, folder_tid, problems):
                 if node["tid"] in nodes:
-                    duplicate(node["tid"], md.name)
+                    duplicate(node["tid"], name)
                     continue
-                if hidden_branch:
+                if hidden_file:
                     node["hidden_self"] = True
                 nodes[node["tid"]] = node
+        for name in dirs:
+            sub = d / name
+            # `.hidden/` 不建文件夹节点、也不进 rel_parts：里面的文件 TID 与原地时一致。
+            # 归档目录里的 `.hidden/` 同样要进（那是这一层自己的文件级归档），否则 TID 会消失。
+            if name == ".hidden":
+                walk(sub, rel_parts, True)
+                continue
+            if hidden_file:
+                # `.hidden/<名字>/` = 与父目录同级的子目录被整目录归档了：按原路径把
+                # 目录节点补回来（TID 不变），子树继续按隐藏解析；重名跳过整棵，免得半截解析。
+                sub_tid = _folder_tid(rel_parts + (name,))
+                if sub_tid in nodes:
+                    duplicate(sub_tid, f"文件夹 {sub}")
+                    continue
+                folder = _new_node(sub_tid, name, parse.slugify(name), _folder_tid(rel_parts),
+                                   float(len(rel_parts) + 1), "", content="", kind="folder")
+                folder["hidden_self"] = True
+                folder["dir"] = str(sub)
+                nodes[sub_tid] = folder
+                walk(sub, rel_parts + (name,), True)
+                continue
+            walk(sub, rel_parts + (name,), hidden_file)
+
+    walk(root, ())
     # 文件级隐藏是「解析后再标记」的，跨文件的父链要在这里统一再解一次
     _resolve_hidden(nodes)
     return nodes

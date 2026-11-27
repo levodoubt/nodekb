@@ -356,6 +356,8 @@ def write_into(nodekb: str, nodes: dict, target: str, content: str, mode: str = 
             f"路径里有点开头的目录/文件（「{stray}」在 {rel} 里）：解析器会跳过它们，写进去等于写了个看不见的文件。"
             f"换成不以点开头的名字（要归档请放进 .hidden/ 目录），或先确认这份内容属于库外。"
         )
+    if dot_segs and not allow_hidden:
+        _fail(f"「{rel}」在归档目录 .hidden/ 里，默认不写。确认要改归档内容就传 allow_hidden=True")
     existing = _read_text(abs_)
     if mode == "create" and existing is not None:
         _fail(f"{rel} 已存在。要追加用 mode=append，要整篇覆盖用 mode=replace")
