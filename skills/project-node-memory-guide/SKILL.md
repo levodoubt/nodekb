@@ -8,6 +8,8 @@ description: 用 .nodekb/ + kb_* 工具沉淀项目长期知识（设计决策�
 
 本文件是**高频使用内容**；完整规则在 `references/`（相对本技能目录），需要时再读。
 
+本技能面向通用 `nodekb`，只介绍 MCP、CLI 与知识库文件本身的规则。不同 Agent 的技能安装目录和 MCP 配置方式由各自产品文档决定。
+
 想知道「这版多了什么」：`references/changes.md`。
 
 ## 什么时候该写
@@ -75,7 +77,7 @@ kb_write target=doc/03-...md      mode=append  content=...
 
 `target` 判定顺序：库里已有的 TID（含无冒号的）→ 库根文件名 → 像路径的字符串（补 `.md`）→ 否则报「没有名为 … 的文件或节点」。
 
-写入/改名成功后自动 git 快照（`autosnap: N 处变更`），**自检有 error 时不快照**；不想快照配 `git: false`。
+写入/改名成功后自动 git 快照（`autosnap: N 处变更`），**自检有 error 时不快照**；读操作不自动快照。
 
 细节（`mode=node` 的限制、CRLF、行号、四道拦截、解析器兜底）：`references/write.md`。
 
@@ -96,20 +98,18 @@ kb_write target=doc/03-...md      mode=append  content=...
 
 - `advice` 每条带 `fix`，一次最多 5 条，不会让 `kb_diag` 失败（CI 可以无视）。
 - 确属有意、又不想每次看见：`diag_ignore.json` 的 `advice` 按 `{code, tid}` 压掉单条，`warnings` 按整条文案正则压掉一条 warning（1.5.17）。
-- 阈值默认 `minFragNodes 10 / fragChars 500 / longSection 10000 / maxItems 5`，可在插件配置 `advice: { … }` 覆盖。
+- 阈值默认 `minFragNodes 10 / fragChars 500 / longSection 10000 / maxItems 5`；逐条豁免使用库内 `diag_ignore.json`。
 
-细节（豁免表 `diag_ignore.json` 的三组正则、TID 文本核对的豁免、`plugin-updated`）：`references/diag.md`。
+细节（豁免表与 TID 文本核对）：`references/diag.md`。
 
 ## 建库与注册
 
 - 建库：`kb_init` 的 `dir` 是**库目录本身**（通常 `.nodekb`）；传上级目录会被拒。默认铺 `doc/`、`index/entry.md`、`lessons/`、`todo/`，只用几个就传 `parts: ["doc","index"]`（`README.md` 与 `diag_ignore.json` 总是铺）。
-- 找不到库先 `kb_list`（会写明工作区、来源与每个库的绝对路径）；已有库用 `kb_register dir=<库目录> name=<名字>` 登记进项目。
-- 列表末尾还会提醒「另有 N 个库不在本工作区」（打开过的库记在 `~/.dsh/nodekb/index.json`）：它们不会被本工作区的名字解析到，用路径传 `kb=`。
-- 升级后第一次 `kb_diag` 会多一条 `plugin-updated`（提醒重读本技能），每条库只提醒一次；它不受 `advice.display` 控制、但计入 `advice.limit`。
+- 找不到库先 `kb_list`（会写明来源与库路径）；已有库用 `kb_register dir=<库目录> name=<名字>` 登记进项目。注册表顺序见 `references/cli.md`。
 
 ## 命令行与库规矩
 
-- 不在 DSH 里也能用同一套引擎：`nodekb list|read|search|backlinks|diag|write|rename|vcs`，`--json` 与工具层同构，退出码 0/1/2。**不要**再自己写包装脚本。详见 `references/cli.md`。
+- 在源码目录直接运行 `node bin/nodekb.mjs …`；完整选项以当前项目 README、实际 `--help` 与 `references/cli.md` 为准。**不要**再自己写包装脚本。
 - 想声明「本库必须这么写」（按目录的引用风格、文件体积上限），写 `.nodekb/rules.json`。没有该文件时行为不变。详见 `references/rules.md`。
 
 ## 明细索引
