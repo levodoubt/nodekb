@@ -1,0 +1,17 @@
+{
+  "name": "nodekb",
+  "version": "1.6.1",
+  "description": "Markdown knowledge base for AI agents: stable TIDs, transclusion projection, structure self-check. MCP server, CLI and read-only WebUI on Node.js built-ins.",
+  "type": "module",
+  "bin": {
+    "nodekb": "./bin/nodekb.mjs"
+  },
+  "license": "MIT",
+  "author": "levodoubt",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "test": "node --test test/core.test.mjs test/cli.test.mjs test/webui.test.mjs test/mcp.test.mjs"
+  }
+}
