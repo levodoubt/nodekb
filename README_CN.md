@@ -232,4 +232,4 @@ node --test test/core.test.mjs test/cli.test.mjs test/webui.test.mjs test/mcp.te
 
 ## 许可
 
-[MIT](LICENSE) © 2026 levodoubt
+[MIT](LICENSE)

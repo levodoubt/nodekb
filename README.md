@@ -197,4 +197,4 @@ The suites cover the shared engine (91 tests mirroring the original Python regre
 
 ## License
 
-[MIT](LICENSE) © 2026 levodoubt
+[MIT](LICENSE)
