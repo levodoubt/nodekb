@@ -24,6 +24,12 @@ import {
   toc_lines,
   TransclusionError,
 } from '../lib/engine/render.js'
+import {
+  checkSentenceLines,
+  loadRules,
+  normalizeRuleDir,
+  sentenceLineFor,
+} from '../lib/engine/rules.js'
 import { formatRename, renameFileNode } from '../lib/engine/rename.js'
 import { scaffold } from '../lib/engine/scaffold.js'
 import {
@@ -35,6 +41,7 @@ import {
 } from '../lib/engine/vcs.js'
 import { KbError, loadLibrary, loadRegistry, openLibrary, registerExisting } from '../lib/library.js'
 import { backlinks, diagLibrary, looksLikeExistingProject } from '../lib/ops.js'
+import { writeInto } from '../lib/engine/write.js'
 import {
   cleanupAll,
   ctxOf,
@@ -291,6 +298,76 @@ describe('TestRender', () => {
     assert.equal(resolve_path(nodes, '.'), 'root')
     assert.equal(resolve_path(nodes, './'), 'root')
   })
+
+  it('test_expand_fanout_budget', () => {
+    // 病态扇出必须尽早被预算拦住，不能指数爆炸
+    const defs = new Map()
+    for (let i = 0; i < 8; i += 1) {
+      defs.set(`d${i}`, {
+        body: Array.from({ length: 8 }, () => `[[tscl="d${i + 1}"]]`).join(' '),
+        ownerTid: 'doc:fake',
+      })
+    }
+    defs.set('d8', { body: 'END', ownerTid: 'doc:fake' })
+    const started = Date.now()
+    assert.throws(
+      () => expand('[[tscl="d0"]]', new Map(), [], { defs }),
+      (e) => e instanceof TransclusionError && /宏展开超过 512 次（疑似病态引用）:\s*d\d+/.test(e.message),
+    )
+    assert.ok(Date.now() - started < 1000, '扇出应在 1 秒内被预算拦住')
+  })
+
+  it('test_expand_chain_budget_boundary', () => {
+    // 恰好 512 次合法，513 次触发预算
+    const chain = (n) => {
+      const defs = new Map()
+      for (let i = 0; i < n; i += 1) {
+        defs.set(`c${i}`, {
+          body: i === n - 1 ? 'END' : `[[tscl="c${i + 1}"]]`,
+          ownerTid: 'doc:fake',
+        })
+      }
+      return defs
+    }
+    assert.equal(expand('[[tscl="c0"]]', new Map(), [], { defs: chain(512) }), 'END')
+    assert.throws(
+      () => expand('[[tscl="c0"]]', new Map(), [], { defs: chain(513) }),
+      (e) => e instanceof TransclusionError && /宏展开超过 512 次（疑似病态引用）:\s*c512/.test(e.message),
+    )
+  })
+
+  it('test_expand_sibling_budget_shared', () => {
+    // 兄弟引用共用同一次渲染操作的预算
+    const defs = new Map([['fact:v', { body: 'V', ownerTid: 'doc:fake' }]])
+    const refs = (n) => Array.from({ length: n }, () => '[[tscl="fact:v"]]').join(' ')
+    const out512 = expand(refs(512), new Map(), [], { defs })
+    assert.equal((out512.match(/V/g) || []).length, 512)
+    assert.throws(
+      () => expand(refs(513), new Map(), [], { defs }),
+      (e) => e instanceof TransclusionError && /宏展开超过 512 次（疑似病态引用）:\s*fact:v/.test(e.message),
+    )
+  })
+
+  it('test_expand_code_fence_exempt_from_budget', () => {
+    // 代码围栏里的示例不计入预算、也不展开
+    const defs = new Map([['fact:v', { body: 'V', ownerTid: 'doc:fake' }]])
+    const refs = Array.from({ length: 600 }, () => '[[tscl="fact:v"]]').join(' ')
+    const out = expand('```\n' + refs + '\n```', new Map(), [], { defs })
+    assert.ok(out.includes('[[tscl="fact:v"]]'))
+    assert.ok(!out.includes('V'))
+  })
+
+  it('test_subtree_two_passes_have_independent_budget', () => {
+    // 子树两遍渲染各自 300 次引用：若两遍共用一个预算会在第二遍越界
+    const refs = Array.from({ length: 300 }, () => '[[tscl="fact:v"]]').join(' ')
+    const tmp = makeLib({
+      '10.md': `# 多\n\n<node name="many">${refs}</node>\n`,
+      'defs.md': '<tscl id="fact:v">V</tscl>\n',
+    })
+    const nodes = parse(tmp)
+    const text = render_subtree(nodes, 'doc:10', 1, ctxOf(tmp, nodes))
+    assert.equal((text.match(/V/g) || []).length, 300)
+  })
 })
 
 // ---------------------------------------------------------------------------
@@ -461,9 +538,23 @@ describe('TestWrite', () => {
   })
 
   it('test_dot_segment_rejected', () => {
-    // 四道拦截③：点开头路径 = 隐形文件
+    // 四道拦截③：点目录会被解析器跳过，写入仍拒绝（理由准确）
     const tmp = makeLib({ '01.md': '# A\n' })
-    assert.throws(() => writeAt(tmp, { target: '.draft/x.md', content: '内容', mode: 'create' }), /点开头/)
+    assert.throws(
+      () => writeAt(tmp, { target: '.draft/x.md', content: '内容', mode: 'create' }),
+      /路径里有以点开头的目录（「\.draft」在 \.draft\/x\.md 里）：解析器会跳过点目录，写进去等于写了个看不见的文件。换成不以点开头的目录名（要归档请放进 \.hidden\/ 目录）。/,
+    )
+    assert.ok(!exists(path.join(nodekbOf(tmp), '.draft')))
+  })
+
+  it('test_dot_file_rejected_by_convention', () => {
+    // 点文件仍被解析器解析，但本项目约定知识库文件不以点开头
+    const tmp = makeLib({ '01.md': '# A\n' })
+    assert.throws(
+      () => writeAt(tmp, { target: '.hidden.md', content: '内容', mode: 'create' }),
+      /文件名以点开头（「\.hidden\.md」在 \.hidden\.md 里）：解析器会照常解析点文件，但本项目约定知识库文件不以点开头。换成不以点开头的名字（要归档请放进 \.hidden\/ 目录），或先确认这份内容属于库外。/,
+    )
+    assert.ok(!exists(path.join(nodekbOf(tmp), '.hidden.md')))
   })
 
   it('test_uppercase_md_rejected', () => {
@@ -513,6 +604,122 @@ describe('TestWrite', () => {
       () => writeAt(tmp, { target: 'doc:01:1.1', content: '### 更深\n\nx', mode: 'node' }),
       /更深/,
     )
+  })
+
+  it('test_write_dir_junction_escape_rejected', () => {
+    const tmp = makeLib({ '01.md': '# A\n' })
+    const kb = nodekbOf(tmp)
+    const outside = path.join(tmp, 'outside')
+    fs.mkdirSync(outside, { recursive: true })
+    writeText(path.join(outside, 'canary.md'), 'ORIG\n')
+    const link = path.join(kb, 'doc', 'outdir')
+    fs.symlinkSync(outside, link, process.platform === 'win32' ? 'junction' : 'dir')
+    assert.throws(
+      () => writeAt(tmp, { target: 'doc/outdir/canary.md', content: 'HACK', mode: 'replace' }),
+      /拒绝写库外路径: doc\/outdir\/canary\.md（符号链接解析后落在库外: /,
+    )
+    assert.equal(readText(path.join(outside, 'canary.md')), 'ORIG\n')
+    assert.throws(
+      () => writeAt(tmp, { target: 'doc/outdir/new.md', content: '# 新\n', mode: 'create' }),
+      /拒绝写库外路径: doc\/outdir\/new\.md（符号链接解析后落在库外: /,
+    )
+    assert.ok(!exists(path.join(outside, 'new.md')))
+  })
+
+  it('test_write_file_symlink_escape_skips_when_unsupported', (t) => {
+    const tmp = makeLib({ '01.md': '# A\n' })
+    const kb = nodekbOf(tmp)
+    const outside = path.join(tmp, 'outside')
+    fs.mkdirSync(outside, { recursive: true })
+    const canary = path.join(outside, 'canary.md')
+    writeText(canary, 'ORIG\n')
+    const link = path.join(kb, 'doc', 'escape.md')
+    try {
+      fs.symlinkSync(canary, link, 'file')
+    } catch (e) {
+      if (['EPERM', 'EACCES', 'ENOTSUP', 'EINVAL'].includes(e.code)) {
+        t.skip(`平台不允许创建文件符号链接 (${e.code})`)
+        return
+      }
+      throw e
+    }
+    assert.throws(
+      () => writeAt(tmp, { target: 'doc/escape.md', content: 'HACK', mode: 'replace' }),
+      /拒绝写库外路径: doc\/escape\.md（符号链接解析后落在库外: /,
+    )
+    assert.equal(readText(canary), 'ORIG\n')
+  })
+
+  it('test_write_root_junction_inside_works', () => {
+    const tmp = makeLib({ '01.md': '# A\n' })
+    const realRoot = nodekbOf(tmp)
+    const holder = mkTemp()
+    const linked = path.join(holder, 'lib')
+    fs.symlinkSync(realRoot, linked, process.platform === 'win32' ? 'junction' : 'dir')
+    writeInto({ nodekb: linked, nodes: new Map() }, { target: 'doc/ok.md', content: '# OK\n', mode: 'create' })
+    assert.ok(exists(path.join(realRoot, 'doc', 'ok.md')))
+  })
+
+  it('test_write_rejects_absolute_source_outside', () => {
+    const tmp = makeLib({
+      '01.md': '# A\n\n## 1.1 段\n\n正文\n\n<node name="fact:x">旧</node>\n\n<tscl id="fact:v">V</tscl>\n',
+    })
+    const nodes = parse(tmp)
+    const outside = path.join(tmp, 'outside.md')
+    writeText(outside, '# 外\n')
+    const sec = nodes.get('doc:01:1.1')
+    assert.ok(sec, '应解析出段节点 doc:01:1.1')
+    sec.source = outside + '#L3'
+    assert.throws(
+      () => writeAt(tmp, { target: 'doc:01:1.1', content: 'NEW', mode: 'node', nodes }),
+      /拒绝写库外路径/,
+    )
+    const nd = nodes.get('fact:x')
+    assert.ok(nd, '应解析出显式节点 fact:x')
+    nd.source = outside + '#L7'
+    assert.throws(
+      () => writeAt(tmp, { target: 'fact:x', content: 'NEW', mode: 'node', nodes }),
+      /拒绝写库外路径/,
+    )
+    const def = collectDefs(nodes).defs.get('fact:v')
+    assert.ok(def && def.ownerTid, '应解析出定义 fact:v 及其宿主')
+    nodes.get(def.ownerTid).source = outside + '#L9'
+    assert.throws(
+      () => writeAt(tmp, { target: 'fact:v', content: 'NEW', mode: 'def', nodes }),
+      /拒绝写库外路径/,
+    )
+    assert.equal(readText(outside), '# 外\n')
+  })
+
+  it('test_write_rechecks_binding_after_read', () => {
+    const tmp = makeLib({ '01.md': '# A\n' })
+    const kb = nodekbOf(tmp)
+    const outside = path.join(tmp, 'outside')
+    fs.mkdirSync(outside, { recursive: true })
+    const target = path.join(kb, 'doc', 'race.md')
+    writeText(target, 'OLD\n')
+    const nodes = parse(tmp)
+    const realRead = fs.readFileSync
+    let swapped = false
+    fs.readFileSync = function patchedRead(p, ...args) {
+      const result = realRead.call(fs, p, ...args)
+      if (!swapped && typeof p === 'string' && path.resolve(p) === path.resolve(target)) {
+        swapped = true
+        fs.unlinkSync(target)
+        fs.symlinkSync(outside, target, process.platform === 'win32' ? 'junction' : 'dir')
+      }
+      return result
+    }
+    try {
+      assert.throws(
+        () => writeAt(tmp, { target: 'doc/race.md', content: 'NEW\n', mode: 'replace', nodes }),
+        /拒绝写库外路径: doc\/race\.md（符号链接解析后落在库外: /,
+      )
+    } finally {
+      fs.readFileSync = realRead
+    }
+    assert.ok(swapped, '读取后应已把目标替换为指向库外的链接')
+    assert.ok(!exists(path.join(outside, 'race.md')))
   })
 })
 
@@ -575,6 +782,376 @@ describe('TestRename', () => {
     assert.ok(!report.renamed)
     assert.equal(report.rewritten.length, 1)
     assert.ok(exists(path.join(nodekbOf(tmp), 'doc', '02.md'))) // 未动文件
+  })
+
+  it('test_rename_dot_name_rejected_by_convention', () => {
+    const tmp = makeLib({ '01.md': '# 一\n' })
+    const dir = path.join(nodekbOf(tmp), 'doc')
+    assert.throws(
+      () => renameFileNode(libOf(tmp), 'doc:01', '.hidden'),
+      /new_name 不能是 \. \/ \.\. 或以 \. 开头（知识库文件命名约定：文件名不以点开头）：「\.hidden」/,
+    )
+    assert.ok(exists(path.join(dir, '01.md')))
+    assert.ok(!exists(path.join(dir, '.hidden.md')))
+  })
+})
+
+// ---------------------------------------------------------------------------
+// TestDefWrite —— kb_write mode=def：只换 <tscl> 开闭标签之间的正文
+// ---------------------------------------------------------------------------
+describe('TestDefWrite', () => {
+  it('test_def_write_inline_keeps_context', () => {
+    const tmp = makeLib({ '01.md': '端口固定 <tscl id="fact:port">8080</tscl>，别改。\n' })
+    const before = readText(path.join(nodekbOf(tmp), 'doc', '01.md'))
+    const res = writeAt(tmp, { target: 'fact:port', content: '9090', mode: 'def' })
+    assert.equal(res.mode, 'def')
+    assert.equal(res.kind, 'def')
+    assert.equal(res.tid, 'fact:port')
+    assert.equal(res.rel, 'doc/01.md')
+    const after = readText(path.join(nodekbOf(tmp), 'doc', '01.md'))
+    assert.equal(after, '端口固定 <tscl id="fact:port">9090</tscl>，别改。\n')
+    assert.notEqual(before, after)
+    // 定义数不增加、owner 不变、定义体是新值
+    const { defs } = collectDefs(parse(tmp))
+    assert.equal(defs.size, 1)
+    assert.equal(defs.get('fact:port').body, '9090')
+    assert.equal(defs.get('fact:port').ownerTid, 'doc:01')
+  })
+
+  it('test_def_write_multiline_heading_not_a_node', () => {
+    const tmp = makeLib({
+      '01.md': '前文。\n\n<tscl id="fact:blk">\n旧一\n旧二\n</tscl>\n\n## 相邻段\n\n正文。\n',
+    })
+    const before = parse(tmp)
+    writeAt(tmp, { target: 'fact:blk', content: '新一\n新二', mode: 'def' })
+    const text = readText(path.join(nodekbOf(tmp), 'doc', '01.md'))
+    assert.ok(text.includes('<tscl id="fact:blk">\n新一\n新二\n</tscl>'))
+    const nodes = parse(tmp)
+    const { defs } = collectDefs(nodes)
+    // 多行定义的 body 自带首尾换行（与手写的多行定义一致）
+    assert.equal(defs.get('fact:blk').body.replace(/^\n+|\n+$/g, ''), '新一\n新二')
+    // 正文里的 `##` 不建节点，相邻段与节点总数都不变（无编号标题的段 TID 按文件内序号）
+    assert.equal(nodes.get('doc:01:1').title, '相邻段')
+    assert.equal(nodes.size, before.size)
+    const { report, code } = libDiagText(nodes, nodekbOf(tmp))
+    assert.equal(code, 0)
+    assert.equal(report.errors.length, 0)
+  })
+
+  it('test_def_write_multiline_to_single_line', () => {
+    const tmp = makeLib({ '01.md': '<tscl id="fact:x">\n一\n二\n</tscl>\n' })
+    writeAt(tmp, { target: 'fact:x', content: '合并成一行', mode: 'def' })
+    const text = readText(path.join(nodekbOf(tmp), 'doc', '01.md'))
+    assert.equal(text, '<tscl id="fact:x">\n合并成一行\n</tscl>\n')
+  })
+
+  it('test_def_write_crlf_stays_crlf', () => {
+    const tmp = makeLib({})
+    const dir = path.join(nodekbOf(tmp), 'doc')
+    fs.mkdirSync(dir, { recursive: true })
+    const crlf = '<tscl id="fact:c">\r\n旧值\r\n</tscl>\r\n\r\n别的段。\r\n'
+    writeBytes(path.join(dir, '01.md'), Buffer.from(crlf, 'utf8'))
+    writeAt(tmp, { target: 'fact:c', content: '新值', mode: 'def' })
+    const raw = fs.readFileSync(path.join(dir, '01.md'), 'utf8')
+    assert.ok(raw.includes('<tscl id="fact:c">\r\n新值\r\n</tscl>'))
+    assert.ok(raw.endsWith('别的段。\r\n'))
+    // 纯 CRLF：没有落单的 \n（\r\r\n 与混排都算坏）
+    assert.ok(!/(^|[^\r])\n/.test(raw))
+    assert.ok(!raw.includes('\r\r\n'))
+  })
+
+  it('test_def_write_rejections_leave_file_untouched', () => {
+    const tmp = makeLib({ '01.md': '句内 <tscl id="fact:a">1</tscl> 结束。\n' })
+    const abs = path.join(nodekbOf(tmp), 'doc', '01.md')
+    const before = readText(abs)
+    // 定义不存在
+    assert.throws(() => writeAt(tmp, { target: 'fact:nope', content: 'x', mode: 'def' }), /没有/)
+    // 句内单行定义不能直接换成多行（换行会把后面的文字算进定义体）
+    assert.throws(() => writeAt(tmp, { target: 'fact:a', content: '多\n行', mode: 'def' }), /句内|多行/)
+    // 定义体里再写 <tscl>：会提前闭合 / 嵌套
+    assert.throws(() => writeAt(tmp, { target: 'fact:a', content: '<tscl id="b">', mode: 'def' }), /tscl/)
+    assert.equal(readText(abs), before)
+  })
+
+  it('test_def_write_rejects_duplicate_and_fence', () => {
+    const dup = makeLib({
+      '01.md': '<tscl id="fact:dup">一</tscl>\n',
+      '02.md': '<tscl id="fact:dup">二</tscl>\n',
+    })
+    assert.throws(() => writeAt(dup, { target: 'fact:dup', content: 'x', mode: 'def' }), /重复/)
+    const fences = makeLib({ '01.md': '<tscl id="fact:f">\n值\n</tscl>\n' })
+    assert.throws(
+      () => writeAt(fences, { target: 'fact:f', content: '上\n```js\n代码\n```', mode: 'def' }),
+      /围栏/,
+    )
+    // 单行 content 也会独占一行回填，同样能拨动围栏开关：必须一并拒（曾经漏拦）
+    const fenceAbs = path.join(nodekbOf(fences), 'doc', '01.md')
+    const fenceBefore = readText(fenceAbs)
+    assert.throws(() => writeAt(fences, { target: 'fact:f', content: '```js', mode: 'def' }), /围栏/)
+    assert.equal(readText(fenceAbs), fenceBefore)
+    // 单行定义 + 单行 content：源码里围栏不在行首，但 kb_read 的正文投影会单独成行，也要拒
+    const seps = makeLib({ '01.md': '值 <tscl id="fact:sep">旧</tscl> 尾巴\n' })
+    assert.throws(() => writeAt(seps, { target: 'fact:sep', content: '```', mode: 'def' }), /围栏/)
+  })
+
+  it('test_def_write_hidden_owner_needs_allow_hidden', () => {
+    const tmp = makeLib({ '01.md': '<tscl id="fact:h">藏前</tscl>\n' })
+    hideAt(tmp, 'doc:01', true)
+    assert.throws(() => writeAt(tmp, { target: 'fact:h', content: 'x', mode: 'def' }), /归档/)
+    const res = writeAt(tmp, { target: 'fact:h', content: '藏后', mode: 'def', allowHidden: true })
+    assert.equal(res.rel, 'doc/.hidden/01.md')
+    const { defs } = collectDefs(parse(tmp))
+    assert.equal(defs.get('fact:h').body, '藏后')
+  })
+})
+
+// ---------------------------------------------------------------------------
+// TestDefRename —— kb_rename target="tscl:旧ID"：改定义 & 精确重写引用
+// ---------------------------------------------------------------------------
+describe('TestDefRename', () => {
+  it('test_def_rename_updates_all_ref_forms', () => {
+    const tmp = makeLib({
+      '01.md':
+        '<tscl id="fact:old">V1</tscl>\n\n引用 [[tscl="fact:old"]] 与 [[tscl=\'fact:old\']] 与旧写法 [[fact:old]]。\n',
+      '02.md':
+        '另一篇 [[tscl="fact:old"]]\n\n```\n[[tscl="fact:old"]] 是示例\n```\n\n行内 `[[tscl="fact:old"]]` 也是示例。\n',
+    })
+    const report = renameFileNode(libOf(tmp), 'tscl:fact:old', 'fact:new')
+    assert.equal(report.kind, 'def')
+    assert.equal(report.from, 'fact:old')
+    assert.equal(report.to, 'fact:new')
+    assert.equal(report.owner, 'doc:01')
+    const a = readText(path.join(nodekbOf(tmp), 'doc', '01.md'))
+    assert.ok(a.includes('<tscl id="fact:new">V1</tscl>'))
+    assert.ok(a.includes('[[tscl="fact:new"]]'))
+    assert.ok(a.includes("[[tscl='fact:new']]"))
+    assert.ok(a.includes('[[fact:new]]'))
+    assert.ok(!a.includes('fact:old'))
+    const b = readText(path.join(nodekbOf(tmp), 'doc', '02.md'))
+    assert.ok(b.includes('另一篇 [[tscl="fact:new"]]'))
+    // 回执按文件逐行给「改引用」；另一篇那 1 处引用要出现在文案里
+    const receipt = formatRename(report)
+    assert.ok(receipt.includes('改引用: doc/02.md（1 处）'), receipt)
+    // 围栏与行内代码里的示例原样保留
+    assert.ok(b.includes('[[tscl="fact:old"]] 是示例'))
+    assert.ok(b.includes('`[[tscl="fact:old"]]`'))
+    const nodes = parse(tmp)
+    const { defs } = collectDefs(nodes)
+    assert.ok(!defs.has('fact:old'))
+    assert.equal(defs.get('fact:new').body, 'V1')
+    const { report: diagRep, code } = libDiagText(nodes, nodekbOf(tmp))
+    assert.equal(code, 0)
+    assert.equal(diagRep.errors.length, 0)
+    // 新 ID 的 backlink 指向两篇引用它的文档
+    const bl = backlinks(nodes, 'fact:new')
+    assert.ok(bl.count >= 1)
+    assert.ok(bl.backlinks.some((r) => r.tid === 'doc:02'))
+  })
+
+  it('test_def_rename_touches_archived_refs', () => {
+    const tmp = makeLib({
+      '01.md': '<tscl id="fact:arch">值</tscl>\n',
+      '02.md': '归档里也引用了 [[tscl="fact:arch"]]\n',
+    })
+    hideAt(tmp, 'doc:02', true)
+    const report = renameFileNode(libOf(tmp), 'tscl:fact:arch', 'fact:arch2')
+    assert.ok(report.rewritten.some((r) => r.path.includes('/.hidden/')))
+    // 默认诊断（不带归档）不能因为归档里的旧引用报 error
+    const { report: diagRep, code } = libDiagText(parse(tmp), nodekbOf(tmp))
+    assert.equal(code, 0)
+    assert.equal(diagRep.errors.length, 0)
+    const nodes = parse(tmp)
+    const { defs } = collectDefs(nodes)
+    assert.ok(defs.has('fact:arch2'))
+    assert.ok(!defs.has('fact:arch'))
+  })
+
+  it('test_def_rename_rejections_leave_files_untouched', () => {
+    const tmp = makeLib({
+      '01.md': '<tscl id="fact:old">V</tscl>\n\n<tscl id="fact:taken">T</tscl>\n\n<node name="nodeid">N</node>\n',
+    })
+    const dir = path.join(nodekbOf(tmp), 'doc')
+    const before = readText(path.join(dir, '01.md'))
+    // 定义不存在
+    assert.throws(() => renameFileNode(libOf(tmp), 'tscl:fact:none', 'fact:x'), /未找到定义/)
+    // 新旧相同
+    assert.throws(() => renameFileNode(libOf(tmp), 'tscl:fact:old', 'fact:old'), /相同/)
+    // 空新名
+    assert.throws(() => renameFileNode(libOf(tmp), 'tscl:fact:old', ''), /不能为空/)
+    // 非法 ID（现行语法表示不了）
+    assert.throws(() => renameFileNode(libOf(tmp), 'tscl:fact:old', 'Fact Old'), /无法|规范/)
+    assert.throws(() => renameFileNode(libOf(tmp), 'tscl:fact:old', '大写ID'), /无法|规范/)
+    // 撞别的定义
+    assert.throws(() => renameFileNode(libOf(tmp), 'tscl:fact:old', 'fact:taken'), /占用/)
+    // 撞节点 TID
+    assert.throws(() => renameFileNode(libOf(tmp), 'tscl:fact:old', 'doc:01'), /撞名/)
+    assert.equal(readText(path.join(dir, '01.md')), before)
+  })
+
+  it('test_def_rename_preflight_conflict_aborts_with_zero_writes', () => {
+    const tmp = makeLib({
+      '01.md': '<tscl id="fact:pf">V</tscl>\n',
+      '02.md': '引用 [[tscl="fact:pf"]]\n',
+    })
+    const dir = path.join(nodekbOf(tmp), 'doc')
+    const a = readText(path.join(dir, '01.md'))
+    const b = readText(path.join(dir, '02.md'))
+    // 模拟「读完后、落盘前，02.md 被别的进程改过」：第一次读原样，第二次（预检）读到的是新内容
+    const realRead = fs.readFileSync
+    let reads = 0
+    fs.readFileSync = function (p, ...rest) {
+      const s = realRead.call(fs, p, ...rest)
+      if (typeof p === 'string' && p.replace(/\\/g, '/').endsWith('/doc/02.md')) {
+        reads++
+        if (reads === 2) return s + '<!-- 别人刚改过 -->\n'
+      }
+      return s
+    }
+    try {
+      assert.throws(
+        () => renameFileNode(libOf(tmp), 'tscl:fact:pf', 'fact:pf2'),
+        /未改动任何文件.*被别的进程改过/s,
+      )
+    } finally {
+      fs.readFileSync = realRead
+    }
+    // 整次拒绝 = 一处都不写：定义与引用都还是旧的
+    assert.equal(readText(path.join(dir, '01.md')), a)
+    assert.equal(readText(path.join(dir, '02.md')), b)
+  })
+
+  it('test_def_rename_single_file_no_refs_ok_and_failures', () => {
+    // ① 单文件库、只有定义没有引用：正常改名成功（这条路径 `paths` 只有一个元素，与跨文件分支不同）
+    const tmp = makeLib({ '01.md': '只有定义 <tscl id="fact:solo">V</tscl>。\n' })
+    const file = path.join(nodekbOf(tmp), 'doc', '01.md')
+    const ok = renameFileNode(libOf(tmp), 'tscl:fact:solo', 'fact:solo2')
+    assert.equal(ok.kind, 'def')
+    assert.equal(ok.renamed, true)
+    assert.equal(ok.partial, false)
+    assert.equal(ok.status, 'ok')
+    assert.deepEqual(ok.rewritten, [{ path: 'doc/01.md', count: 0, def: true }])
+    assert.deepEqual(ok.skipped, [])
+    assert.match(readText(file), /<tscl id="fact:solo2">V<\/tscl>/)
+    const okText = formatRename(ok)
+    assert.match(okText, /已重命名定义/)
+    assert.doesNotMatch(okText, /部分完成|部分写入不回滚/)
+
+    // ② 同样形状，定义标签写失败：库仍是旧定义，回执不得声称改名成功
+    const tmp2 = makeLib({ '01.md': '只有定义 <tscl id="fact:tag">V</tscl>。\n' })
+    const file2 = path.join(nodekbOf(tmp2), 'doc', '01.md')
+    const before2 = readText(file2)
+    const realWrite = fs.writeFileSync
+    fs.writeFileSync = function (p, ...rest) {
+      if (typeof p === 'string' && p.replace(/\\/g, '/').endsWith('/doc/01.md')) {
+        const e = new Error('EPERM: operation not permitted, open')
+        e.code = 'EPERM'
+        throw e
+      }
+      return realWrite.call(fs, p, ...rest)
+    }
+    let bad
+    try {
+      bad = renameFileNode(libOf(tmp2), 'tscl:fact:tag', 'fact:tag2')
+    } finally {
+      fs.writeFileSync = realWrite
+    }
+    assert.equal(bad.renamed, false)
+    assert.equal(bad.partial, true)
+    assert.equal(bad.status, 'partial')
+    assert.equal(readText(file2), before2)
+    const badText = formatRename(bad)
+    assert.doesNotMatch(badText, /已重命名定义/)
+    assert.doesNotMatch(badText, /定义标签本身变了/)
+    assert.match(badText, /未完成改名/)
+
+    // ③ 单文件库的预检冲突同样整次拒绝、零写入
+    const tmp3 = makeLib({ '01.md': '只有定义 <tscl id="fact:pf3">V</tscl>。\n' })
+    const file3 = path.join(nodekbOf(tmp3), 'doc', '01.md')
+    const before3 = readText(file3)
+    const realRead = fs.readFileSync
+    let reads = 0
+    fs.readFileSync = function (p, ...rest) {
+      const s = realRead.call(fs, p, ...rest)
+      if (typeof p === 'string' && p.replace(/\\/g, '/').endsWith('/doc/01.md')) {
+        reads++
+        if (reads === 2) return s + '<!-- 别人刚改过 -->\n'
+      }
+      return s
+    }
+    try {
+      assert.throws(
+        () => renameFileNode(libOf(tmp3), 'tscl:fact:pf3', 'fact:pf4'),
+        /未改动任何文件.*被别的进程改过/s,
+      )
+    } finally {
+      fs.readFileSync = realRead
+    }
+    assert.equal(readText(file3), before3)
+  })
+
+  it('test_def_rename_partial_write_reports_honestly', () => {
+    const tmp = makeLib({
+      '01.md': '<tscl id="fact:pw">V</tscl>\n',
+      '02.md': '引用 [[tscl="fact:pw"]]\n',
+    })
+    const dir = path.join(nodekbOf(tmp), 'doc')
+    const realWrite = fs.writeFileSync
+    fs.writeFileSync = function (p, ...rest) {
+      if (typeof p === 'string' && p.replace(/\\/g, '/').endsWith('/doc/02.md')) {
+        const err = new Error('EACCES: permission denied')
+        err.code = 'EACCES'
+        throw err
+      }
+      return realWrite.call(fs, p, ...rest)
+    }
+    let report
+    try {
+      report = renameFileNode(libOf(tmp), 'tscl:fact:pw', 'fact:pw2')
+    } finally {
+      fs.writeFileSync = realWrite
+    }
+    assert.equal(report.kind, 'def')
+    assert.equal(report.status, 'partial')
+    assert.equal(report.partial, true)
+    // 定义标签确实落盘了；不能把整件事说成失败，也不能说成全部成功
+    assert.equal(report.renamed, true)
+    assert.ok(report.skipped.some((s) => s.path === 'doc/02.md'))
+    const receipt = formatRename(report)
+    assert.ok(receipt.includes('已部分完成（不是全部成功）'), receipt)
+    assert.ok(!receipt.includes('已重命名定义'), receipt)
+    assert.ok(receipt.includes('跳过 1 个文件（未写全）：'), receipt)
+    assert.ok(receipt.includes('部分写入不回滚、也不自动快照'), receipt)
+    assert.ok(readText(path.join(dir, '01.md')).includes('<tscl id="fact:pw2">'))
+    assert.ok(readText(path.join(dir, '02.md')).includes('[[tscl="fact:pw"]]'))
+  })
+
+  it('test_def_rename_tag_write_failure_is_not_renamed', () => {
+    const tmp = makeLib({
+      '01.md': '<tscl id="fact:tw">V</tscl>\n',
+      '02.md': '引用 [[tscl="fact:tw"]]\n',
+    })
+    const realWrite = fs.writeFileSync
+    fs.writeFileSync = function (p, ...rest) {
+      if (typeof p === 'string' && p.replace(/\\/g, '/').endsWith('/doc/01.md')) {
+        throw new Error('EPERM: 写不进去')
+      }
+      return realWrite.call(fs, p, ...rest)
+    }
+    let report
+    try {
+      report = renameFileNode(libOf(tmp), 'tscl:fact:tw', 'fact:tw2')
+    } finally {
+      fs.writeFileSync = realWrite
+    }
+    // 定义标签没写成功：renamed 必须是 false，文案不能说「已重命名定义」或「只有定义标签本身变了」
+    assert.equal(report.renamed, false)
+    assert.equal(report.status, 'partial')
+    const receipt = formatRename(report)
+    assert.ok(receipt.includes('未完成改名'), receipt)
+    assert.ok(!receipt.includes('已重命名定义'), receipt)
+    assert.ok(!receipt.includes('只有定义标签本身变了'), receipt)
+    // 定义文件都没写成功，后面的引用文件也不再动：两个文件都要出现在跳过清单里
+    assert.ok(receipt.includes('跳过 2 个文件（未写全）：'), receipt)
   })
 })
 
@@ -790,6 +1367,28 @@ describe('TestDiag', () => {
     const nodes = parse(tmp)
     assert.ok(!nodes.has('git'))
     assert.ok(!nodes.has('git:x'))
+  })
+
+  it('test_parse_dot_file_visible_and_reference', () => {
+    // 点文件仍被解析：可进 TOC、按 TID 读、被真实 [[node]] 引用且 diag 不报悬空
+    const tmp = makeLib({ '01.md': '# 入口\n\n引用点文件 [[node=".hidden"]]。\n' })
+    const nodekb = nodekbOf(tmp)
+    writeText(path.join(nodekb, '.hidden.md'), '# 点文件\n\n点文件正文。\n')
+    fs.mkdirSync(path.join(nodekb, '.draft'))
+    writeText(path.join(nodekb, '.draft', 'secret.md'), '# 点目录里\n')
+    const nodes = parse(tmp)
+    assert.ok(nodes.has('.hidden'))
+    assert.equal(nodes.get('.hidden').kind, 'file')
+    assert.ok(!nodes.has('draft'))
+    assert.ok(!nodes.has('draft:secret'))
+    const toc = cmdRead(nodes, '.', { toc: true })
+    assert.ok(toc.text.includes('.hidden'))
+    const rd = cmdRead(nodes, '.hidden', {})
+    assert.equal(rd.code, 0)
+    assert.ok(rd.text.includes('点文件正文。'))
+    const dg = libDiagText(nodes, nodekb)
+    assert.equal(dg.report.errors.length, 0, JSON.stringify(dg.report.errors))
+    assert.equal(dg.report.errors.some((e) => e.includes('悬空')), false)
   })
 
   it('test_rules_json_checks', () => {
@@ -1239,5 +1838,292 @@ describe('TestRenameBatch', () => {
     assert.ok(!exists(path.join(nodekbOf(tmp), 'doc', '06-z.md')))
     // CLI stderr 文案「doc/01.md→doc/03-x.md」的引擎来源：
     assert.match(formatRename(r1), /已重命名「doc\/01\.md」→「doc\/03-x\.md」/)
+  })
+})
+
+describe('TestRulesAdviceLayout', () => {
+  const sharedLine = '重复出现在很多文件里的同一句正文。'
+
+  function fragFiles(dir, n, { h1 = true } = {}) {
+    const out = {}
+    for (let i = 0; i < n; i++) {
+      out[`${dir}/f${i}.md`] = `${h1 ? `# 主题 ${i}\n\n` : ''}这是文件 ${i} 的一小段正文内容。\n${sharedLine}\n`
+    }
+    return out
+  }
+
+  it('test_advice_exclude_dirs_structure', () => {
+    const baseFiles = {
+      ...fragFiles('git-history', 10),
+      ...fragFiles('git-history/sub', 10),
+      ...fragFiles('git-history-notes', 10),
+      ...fragFiles('doc', 10),
+    }
+    const noRules = makeLib(baseFiles, '.')
+    const rep0 = libDiagText(parse(noRules), nodekbOf(noRules)).report
+    const codes0 = rep0.advice.filter((a) => a.code === 'merge-fragments').map((a) => a.node).sort()
+    assert.deepEqual(codes0, ['doc', 'git-history', 'git-history-notes', 'git-history:sub'])
+
+    const tmp = makeLib({
+      ...baseFiles,
+      'rules.json': JSON.stringify({
+        advice: { excludeDirs: { 'merge-fragments': ['git-history/'] } },
+      }),
+    }, '.')
+    const rep = libDiagText(parse(tmp), nodekbOf(tmp)).report
+    const nodes = rep.advice.filter((a) => a.code === 'merge-fragments').map((a) => a.node).sort()
+    assert.deepEqual(nodes, ['doc', 'git-history-notes'])
+    assert.ok(rep.advice.some((a) => a.code === 'extract-tscl'))
+    assert.ok(rep.advice.some((a) => a.code === 'missing-entry'))
+    assert.deepEqual(rep.errors, [])
+  })
+
+  it('test_advice_exclude_dirs_validation', () => {
+    assert.deepEqual(normalizeRuleDir('git-history/'), { ok: true, dir: 'git-history' })
+    assert.deepEqual(normalizeRuleDir('a\\b'), { ok: true, dir: 'a/b' })
+    for (const bad of ['', '.', '..', './a/', '/abs', 'C:/x', 'C:\\x', '../up', 'a//b', 'a/../b']) {
+      assert.equal(normalizeRuleDir(bad).ok, false, bad)
+    }
+
+    const tmp = makeLib({
+      'rules.json': JSON.stringify({
+        advice: {
+          excludeDirs: {
+            'merge-fragments': ['git-history/', 'a\\b', '/abs', 'C:/x', '../up', 'a//b', '', 7, 'git-history'],
+            'not-a-code': ['x'],
+          },
+          unknownField: true,
+        },
+      }),
+    }, '.')
+    const { rules, problems } = loadRules(nodekbOf(tmp))
+    assert.deepEqual(rules.advice.excludeDirs['merge-fragments'], ['git-history', 'a/b'])
+    assert.ok(!('not-a-code' in rules.advice.excludeDirs))
+    const text = problems.map((p) => p.message).join('\n')
+    assert.match(text, /只认 excludeDirs/)
+    assert.match(text, /只认 merge-fragments/)
+    assert.match(text, /不合法/)
+    assert.ok(problems.some((p) => p.code === 'rules-unknown'))
+    assert.ok(problems.some((p) => p.code === 'rules-invalid'))
+
+    const t2 = makeLib({
+      'rules.json': JSON.stringify({ advice: { excludeDirs: { 'merge-fragments': 'git-history' } } }),
+    }, '.')
+    const r2 = loadRules(nodekbOf(t2))
+    assert.equal(r2.rules, null)
+    assert.match(r2.problems[0].message, /必须是目录数组/)
+
+    const t3 = makeLib({ 'rules.json': JSON.stringify({ advice: 'x' }) }, '.')
+    const r3 = loadRules(nodekbOf(t3))
+    assert.equal(r3.rules, null)
+    assert.match(r3.problems[0].message, /advice 必须是对象/)
+
+    const t4 = makeLib({
+      'rules.json': JSON.stringify({ advice: { excludeDirs: { 'merge-fragments': [] } } }),
+    }, '.')
+    const r4 = loadRules(nodekbOf(t4))
+    assert.deepEqual(r4.rules, { advice: { excludeDirs: { 'merge-fragments': [] } } })
+    assert.deepEqual(r4.problems, [])
+  })
+
+  it('test_sentence_line_rules_config', () => {
+    const tmp = makeLib({
+      'rules.json': JSON.stringify({
+        layout: {
+          sentenceLine: {
+            default: false,
+            doc: true,
+            lessons: false,
+            '': true,
+            '.': true,
+            'a/b': true,
+            'a\\b': true,
+            bad: 'yes',
+          },
+          other: true,
+        },
+      }),
+    }, '.')
+    const { rules, problems } = loadRules(nodekbOf(tmp))
+    assert.deepEqual(rules.layout.sentenceLine, { default: false, doc: true, lessons: false })
+    assert.equal(sentenceLineFor(rules, 'doc'), true)
+    assert.equal(sentenceLineFor(rules, 'lessons'), false)
+    assert.equal(sentenceLineFor(rules, 'other'), false)
+    const text = problems.map((p) => p.message).join('\n')
+    assert.match(text, /只认 sentenceLine/)
+    assert.match(text, /顶层目录名/)
+    assert.match(text, /只能是 true \/ false/)
+    assert.ok(problems.some((p) => p.code === 'rules-unknown'))
+    assert.ok(problems.some((p) => p.code === 'rules-invalid'))
+
+    const tmp2 = makeLib({
+      'rules.json': JSON.stringify({ layout: { sentenceLine: { default: true, lessons: false } } }),
+    }, '.')
+    const r2 = loadRules(nodekbOf(tmp2)).rules
+    assert.equal(sentenceLineFor(r2, 'lessons'), false)
+    assert.equal(sentenceLineFor(r2, 'anything'), true)
+    assert.equal(sentenceLineFor(r2, null), true)
+
+    const t3 = makeLib({ 'rules.json': JSON.stringify({ layout: { sentenceLine: true } }) }, '.')
+    const r3 = loadRules(nodekbOf(t3))
+    assert.equal(r3.rules, null)
+    assert.match(r3.problems[0].message, /必须是对象/)
+  })
+
+  it('test_sentence_line_prose_and_boundaries', () => {
+    const text = [
+      '# 标题没有句号也不算',
+      '',
+      '这一句还没写完',
+      '下一行把句子补完。',
+      '',
+      '这一句结束了。',
+      '独立的一句也不会报。',
+      '',
+      '这里用硬换行结尾  ',
+      '下一行是新的句子',
+      '',
+      '这一句用省略号结尾...',
+      '下一行不算续行。',
+      '',
+      '标签后面是：',
+      '内容直接写下一行。',
+      '',
+      '版本号是 3.14',
+      '后面还有说明。',
+      '',
+      '这一行结尾是行内代码 `不算。`',
+      '下一行。',
+      '',
+      '详见 [文档。](https://example.com)',
+      '下一行。',
+      '',
+      '详见 [文档](https://example.com)。',
+      '下一行。',
+      '',
+      '详见 [文档。](https://en.wikipedia.org/wiki/Foo_(bar))',
+      '下一行。',
+      '',
+      '详见 [文档。](<https://example.com/a(b)>)',
+      '下一行。',
+      '',
+      '见 [结束。](<a(b)> "title")',
+      '下一行。',
+    ].join('\n')
+    const ws = checkSentenceLines(text, 'doc/a.md', 'doc')
+    const lines = ws.map((w) => Number(/第 (\d+) 行/.exec(w.message)[1]))
+    assert.deepEqual(lines, [3, 18, 21])
+    for (const w of ws) {
+      assert.equal(w.code, 'rules-sentence-line')
+      assert.match(w.message, /rules\.json 的 layout\.sentenceLine 要求一句一行/)
+    }
+  })
+
+  it('test_sentence_line_exemptions', () => {
+    const text = [
+      '---',
+      'title: 示例',
+      'note: 没有句号',
+      '---',
+      '',
+      '```',
+      '代码里没有句号',
+      '下一行',
+      '```',
+      '',
+      '| 列一 | 列二 |',
+      '| --- | --- |',
+      '| 甲没句号 | 乙也没句号 |',
+      '',
+      '- 列表项没句号',
+      '  缩进续行也没句号',
+      '',
+      '> **标签**：',
+      '> 引用第一行没句号',
+      '> 引用第二行。',
+      '',
+      '<div>',
+      'HTML 里没有句号',
+      '下一行也没句号',
+      '</div>',
+      '',
+      '<node name="x">',
+      '节点第一行没句号',
+      '节点第二行。',
+      '</node>',
+      '',
+      '<tscl id="v">',
+      '定义里没有句号',
+      '下一行也没有',
+      '</tscl>',
+      '',
+      '跨行链接 [文字',
+      '继续](https://example.com) 后面',
+      '',
+      '引用块标签：',
+      '',
+      '> <tscl id="q">',
+      '> 定义里没有句号',
+      '> 下一行也没有',
+      '> </tscl>',
+      '',
+      '> ```',
+      '> 引用围栏里没有句号',
+      '> 仍在围栏里',
+      '> ```',
+    ].join('\n')
+    const ws = checkSentenceLines(text, 'doc/b.md', 'doc')
+    const lines = ws.map((w) => Number(/第 (\d+) 行/.exec(w.message)[1]))
+    assert.deepEqual(lines, [19, 28])
+  })
+
+  it('test_sentence_line_quoted_fence_and_tscl_isolation', () => {
+    const text = [
+      '> ```',
+      '> 引用围栏没句号',
+      '> 仍在围栏里',
+      '> ```',
+      '',
+      '> <tscl id="q">',
+      '> ```',
+      '> 定义里没句号',
+      '> </tscl>',
+      '',
+      '这一行没句号',
+      '下一行补完。',
+      '',
+      '<tscl id="t">',
+      '~~~',
+      '定义里没句号',
+      '</tscl>',
+      '',
+      '| 列一 | 列二 |',
+      '| --- | --- |',
+      '| 甲 | 乙 |',
+    ].join('\n')
+    const ws = checkSentenceLines(text, 'doc/c.md', 'doc')
+    const lines = ws.map((w) => Number(/第 (\d+) 行/.exec(w.message)[1]))
+    assert.deepEqual(lines, [11])
+  })
+
+  it('test_sentence_line_diag_warning_and_strict', () => {
+    const files = {
+      'doc/wrapped.md': '# 折行\n\n第一行还没写完\n第二行补完。\n',
+      'lessons/other.md': '# 其它\n\n第一行还没写完\n第二行补完。\n',
+    }
+    const noRules = makeLib(files, '.')
+    const r0 = libDiagText(parse(noRules), nodekbOf(noRules))
+    assert.equal(r0.report.warnings.some((w) => /rules-sentence-line|sentenceLine/.test(w)), false)
+
+    const tmp = makeLib({
+      ...files,
+      'rules.json': JSON.stringify({ layout: { sentenceLine: { doc: true } } }),
+    }, '.')
+    const good = libDiagText(parse(tmp), nodekbOf(tmp))
+    assert.ok(good.report.warnings.some((w) => /doc\/wrapped\.md 第 3 行/.test(w)))
+    assert.ok(!good.report.warnings.some((w) => /lessons\/other\.md/.test(w)))
+    assert.equal(good.report.exit_code, 0)
+    const strict = libDiagText(parse(tmp), nodekbOf(tmp), { strict: true })
+    assert.equal(strict.report.exit_code, 2)
   })
 })

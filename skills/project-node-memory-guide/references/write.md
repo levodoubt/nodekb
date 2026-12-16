@@ -2,14 +2,17 @@
 
 `SKILL.md` 里只留三条铁律；这里是完整规则，**写入被拒或回执看不懂时读这一份**。
 
-## 四种写法
+## 五种写法
 
 ```
 kb_write target=lessons/003-cp936.md   mode=create  content=...
 kb_write target=<显式节点TID>          mode=node    content=...   # 只换 <node> 之间的正文
 kb_write target=<段节点TID>            mode=node    content=...   # 也可以换 ## 段落的正文
 kb_write target=doc/03-...md           mode=append  content=...
+kb_write target=<tscl定义ID>           mode=def     content=...   # 只换 tscl 开闭标签之间的定义体
 ```
+
+`mode=def` 的 target 是精确定义 ID，content 只含定义体，不写 `<tscl>` 开闭标签。它保留标签外前后文本与原文件换行；定义不存在、重复、归档未授权、定义体会嵌套/提前闭合或含代码围栏时拒绝且零写入。句内单行定义不能直接改成多行；多行定义可写单行或多行正文。
 
 ## `target` 判定顺序
 
@@ -20,7 +23,7 @@ kb_write target=doc/03-...md           mode=append  content=...
 - 写完**看返回值里的校验结果**：悬空引用、重复定义、`<node>` 没独占一行，都会当场报回来。
 - 改已有内容用 `append` / `node`，**不要 `replace` 整篇**（会丢掉别人刚写的段落）。
 - 新建文件前先 `kb_read mode=toc` 确认没有同主题的旧文件。
-- 库是内嵌 git 仓库，**写入/改名成功后会自动快照**：commit message 形如 `autosnap: 3 处变更`，回执里有一行 `快照: autosnap: 3 处变更`。**写后自检有 error 时不再快照**，修好后的下一次写入会一并提交。看历史用 `kb_vcs_status`（默认最近 5 条，`count` 可调）。
+- 库是内嵌 git 仓库，**写入/改名成功后会自动快照**：commit message 形如 `autosnap: 3 处变更`，回执里有一行 `快照: autosnap: 3 处变更`。**写后自检有 error 或定义改名部分落盘时不再快照**，修好后的下一次写入会一并提交。看历史用 `kb_vcs_status`（默认最近 5 条，`count` 可调）。
 
 ## `mode=node` 的限制
 
@@ -34,7 +37,8 @@ kb_write target=doc/03-...md           mode=append  content=...
 ## 格式与校验
 
 - 文件原本用 CRLF 就继续用 CRLF（不会被写成混排）。`content` 里的 CRLF 会被归一成 LF、落盘时再按原文件的换行写回；`append` 的结尾换行由工具补。
-- 路径必须是**小写 `.md`**，且不能有点开头的目录/文件（解析器会跳过）——**唯一例外是 `.hidden/`**：那是归档的约定目录（里面仍被解析、只标记隐藏），`todo/.hidden/002-x.md` 能写进去，但**和按 TID 写归档节点一样要 `allow_hidden=true`**。回执里的路径统一 `/` 分隔。
+- 路径必须是**小写 `.md`**，且不能有点开头的目录/文件——点目录（`.draft/x.md`）会被解析器跳过，点文件（`.hidden.md`）会被照常解析、但按本项目命名约定仍拒绝写入——**唯一例外是 `.hidden/`**：那是归档的约定目录（里面仍被解析、只标记隐藏），`todo/.hidden/002-x.md` 能写进去，但**和按 TID 写归档节点一样要 `allow_hidden=true`**。回执里的路径统一 `/` 分隔。
+- 写入按**真实路径**校验边界：库内中间目录/目标是指向库外的符号链接或目录 junction 时拒绝，库外文件不变；库根本身是指向真实库的链接且目标仍在库内时正常写入。`mode=node`/`def` 的 `node.source` 指向库外同样拒绝，读后落盘前会再次校验。
 - **归档节点默认只读**：目标是隐藏节点时要显式 `allow_hidden=true`（命令行 `--allow-hidden`）。写归档通常说明它不该再归档了——考虑先取消隐藏再写。
 - 段写入会自动补「标题 / 空行 / 正文 / 空行」，且**幂等**——同一段连写多次不会每次多长一个空行。
 - 写入校验与解析器同一口径：围栏和**行内代码**里的 `<node>` / `<tscl>` 是示例，不拦；报错行号按你传的 `content` 算（首尾空行不计）。
@@ -44,7 +48,8 @@ kb_write target=doc/03-...md           mode=append  content=...
 ## 写入校验的两层
 
 - `validateContent`：标签形态 + 成对（`mode=replace` 关掉成对那半）+ 标题行。
-- `writeInto` 入口：换行归一、路径检查、段边界解析。
+- `writeInto` 入口：换行归一、路径检查、段边界解析；`mode=def` 走定义定位与定义体守卫。
+- 文件改名重写节点 TID 引用；定义改名用 `target="tscl:<旧ID>"`，只改定义标签与精确 ID 引用，代码区示例不动。定义改名写盘前统一预检，并发变化整次拒绝且零写入；部分落盘标 `partial`、执行写后诊断且不自动快照。
 - 改名除了重写引用，收尾也跑一次 `diag` 把 error 带进回执。
 
 ## 板块纪律：todo 只放未完成项

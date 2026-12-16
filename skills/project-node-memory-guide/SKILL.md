@@ -1,6 +1,6 @@
 ---
 name: project-node-memory-guide
-version: 1.6.1
+version: 1.7.0
 description: 用 .nodekb/ + kb_* 工具沉淀项目长期知识（设计决策、踩坑、事实常量、待办、交接）时的写法规范——什么时候该写、文件怎么分、TID 怎么起、唯一事实用 tscl 怎么共享、先读什么再写什么。准备创建知识库时先读该技能。
 ---
 
@@ -67,26 +67,28 @@ kb_search query=...         # toc 里找不到再搜
 kb_write target=lessons/003-x.md  mode=create  content=...
 kb_write target=<节点TID>          mode=node    content=...
 kb_write target=doc/03-...md      mode=append  content=...
+kb_write target=<tscl定义ID>       mode=def     content=...
 ```
 
 三条铁律：
 
 1. **写完看回执里的校验结果**（悬空引用、重复定义、标签形态都会当场报）。
-2. 改已有内容用 `append` / `node`，**不要 `replace` 整篇**；`mode=node` 的 `content` 不要带标题行。
+2. 改已有内容用 `append` / `node`，**不要 `replace` 整篇**；`mode=node` 的 `content` 不要带标题行；`mode=def` 的 `content` 只含定义体，不含 `<tscl>` 标签。
 3. 路径必须**小写 `.md`**；`content` 里不要写 `</node>`，标签要成对，未闭合会被拒。
 
-`target` 判定顺序：库里已有的 TID（含无冒号的）→ 库根文件名 → 像路径的字符串（补 `.md`）→ 否则报「没有名为 … 的文件或节点」。
+`target` 判定顺序：库里已有的 TID（含无冒号的）→ 库根文件名 → 像路径的字符串（补 `.md`）→ 否则报「没有名为 … 的文件或节点」。`mode=def` 时 target 直接按精确定义 ID 解析，不走这套推断。
 
-写入/改名成功后自动 git 快照（`autosnap: N 处变更`），**自检有 error 时不快照**；读操作不自动快照。
+写入/改名成功后自动 git 快照（`autosnap: N 处变更`），**自检有 error 或定义改名部分落盘时不快照**；读操作不自动快照。
 
-细节（`mode=node` 的限制、CRLF、行号、四道拦截、解析器兜底）：`references/write.md`。
+细节（`mode=node` / `mode=def` 的限制、CRLF、行号、四道拦截、解析器兜底）：`references/write.md`。
 
 ## 改名（`kb_rename`）
 
-- `new_name` **只能是同目录文件名**（不能带 `/` 或 `..`）；跨目录搬先 `git mv` 再修引用。撞已有 TID 会拒。
-- 它会重写 `[[…]]` 与 `<node>` 的 `tid=` / `name=` / `parent=`；改名后还有旧前缀就 `kb_diag` warning。
-- 先自检再快照；**只改大小写也可以**（TID 本来就小写，只动文件系统）。
-- 要一次改很多个文件用 `nodekb rename --batch 计划.json`（先 `--dry-run`），别写脚本循环。
+- 文件改名时 `new_name` **只能是同目录文件名**（不能带 `/` 或 `..`）；跨目录搬先 `git mv` 再修引用。撞已有 TID 会拒。
+- 文件改名会重写 `[[…]]` 与 `<node>` 的 `tid=` / `name=` / `parent=`；改名后还有旧前缀就 `kb_diag` warning。**只改大小写也可以**（TID 本来就小写，只动文件系统）。
+- 定义改名用 `target="tscl:<旧定义ID>"`、`new_name="<完整新定义ID>"`：定义标签与真实 `[[tscl]]` 引用一起改，代码区示例不动；支持 dry-run。
+- 定义改名在写盘前统一预检，并发改动会整次拒绝且零写入；部分落盘会明确标 `partial`、返回写后诊断且不自动快照。
+- 先自检再快照；要一次改很多个文件或定义用 `nodekb rename --batch 计划.json`（先 `--dry-run`），别写脚本循环。
 
 ## 诊断（`kb_diag`）
 
@@ -110,7 +112,7 @@ kb_write target=doc/03-...md      mode=append  content=...
 ## 命令行与库规矩
 
 - 在源码目录直接运行 `node bin/nodekb.mjs …`；完整选项以当前项目 README、实际 `--help` 与 `references/cli.md` 为准。**不要**再自己写包装脚本。
-- 想声明「本库必须这么写」（按目录的引用风格、文件体积上限），写 `.nodekb/rules.json`。没有该文件时行为不变。详见 `references/rules.md`。
+- 想声明「本库必须这么写」（按目录的引用风格、文件体积上限、advice 排除目录、一句一行），写 `.nodekb/rules.json`。没有该文件时行为不变。详见 `references/rules.md`。
 
 ## 明细索引
 
@@ -120,5 +122,5 @@ kb_write target=doc/03-...md      mode=append  content=...
 | `references/write.md` | `kb_write` 全部限制、`target` 判定、校验两层、四道拦截 |
 | `references/diag.md` | 三档细节、advice 阈值与判据、豁免表（五组）、TID 文本核对 |
 | `references/cli.md` | `nodekb` 命令表、`--json`、退出码、批量改名计划文件 |
-| `references/rules.md` | `rules.json` 两个键的语义与现成配置 |
+| `references/rules.md` | `rules.json` 各键（refStyle / limits / advice / layout）的语义与现成配置 |
 | `references/changes.md` | 版本升级说明：新版本更新了什么 |

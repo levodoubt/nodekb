@@ -13,3 +13,6 @@ kb_registry.json
 # 编辑器
 .vscode/
 .idea/
+
+# npm 本地缓存（测试/安装时由环境自动生成）
+.npm-cache/

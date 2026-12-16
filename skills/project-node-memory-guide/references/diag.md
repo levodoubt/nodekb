@@ -36,6 +36,7 @@
 
 - 逐条豁免：`diag_ignore.json` 的第四项 `advice`，形如 `{"advice":[{"code":"long-section","tid":"lesson:0"}]}`；`code` 与 `tid` 都是正则、**同时命中**才压掉（只写 `code` 会把同类建议全压掉，只写 `tid` 会压掉该节点的全部建议）。
 - **整条 warnings 豁免**（1.5.17）：`diag_ignore.json` 的第五项 `warnings` 是正则列表，匹配的是告警文案本身（如 `不可解析的 TID 文本`），一条命中就把那条告警从报告里拿掉。适合「库里大量手写示例、又不想挨条改」的场景；比 `tids` 粗，能不用就不用。
+- 声明式规则：`rules.json` 的 `advice.excludeDirs` 可按 advice code（目前只认 `merge-fragments`）排除库根相对 POSIX 目录及其后代；`layout.sentenceLine` 可按顶层目录声明「一句一行」，违规只报 `rules-sentence-line` warning，不改文，`--strict` 时同样失败。语义见 `references/rules.md`。
 - CLI 与 MCP 使用同一套默认规则及 `diag_ignore.json`。
 
 `merge-fragments` 按**整篇**判（文件节点正文 + 它下面全部 `##` 段与 `<node>` 的总字数），不只数 H1 到第一个 `##` 之间那句导语——「一文件一章节、正文都在 `##` 下」是推荐布局，不该被判碎片。「同一句散在多处」只报最扎眼的 2 条。

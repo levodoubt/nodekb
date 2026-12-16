@@ -42,6 +42,37 @@ const ALL_TOOLS = [
   'kb_vcs_status',
 ]
 
+// 刻意分歧：定义写入/改名能力与已审阅的 VCS 快照描述；其余字段仍与 Python 清单逐字比对。
+const DIFF_PATHS = {
+  kb_write: [
+    'description',
+    'inputSchema.properties.target.description',
+    'inputSchema.properties.content.description',
+    'inputSchema.properties.mode.enum',
+    'inputSchema.properties.mode.description',
+  ],
+  kb_rename: [
+    'description',
+    'inputSchema.properties.target.description',
+    'inputSchema.properties.new_name.description',
+  ],
+  kb_vcs_status: ['description'],
+}
+
+/** 删掉刻意分歧的字段，剩下的必须与 Python 清单逐字一致 */
+function withoutIntendedDiff(tools) {
+  const copy = structuredClone(tools)
+  for (const tool of copy) {
+    for (const dotted of DIFF_PATHS[tool.name] || []) {
+      const parts = dotted.split('.')
+      let owner = tool
+      for (const key of parts.slice(0, -1)) owner = owner[key]
+      delete owner[parts[parts.length - 1]]
+    }
+  }
+  return copy
+}
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
 
 function txt(resp) {
@@ -195,7 +226,8 @@ test('2 tools/list：11 个工具与 Python 清单逐字段一致（含 schema�
   assert.equal(tools.length, 11)
   assert.deepEqual(tools.map((x) => x.name), ALL_TOOLS)
   // 与 Python `_tools()` 的导出逐字一致：name / description / inputSchema 全字段
-  assert.deepEqual(tools, TOOLS_PY)
+  // 定义能力及已审阅的 VCS 描述存在显式差异，见 DIFF_PATHS。
+  assert.deepEqual(withoutIntendedDiff(tools), withoutIntendedDiff(TOOLS_PY))
 
   const by = Object.fromEntries(tools.map((x) => [x.name, x]))
   for (const tool of tools) {
@@ -215,7 +247,11 @@ test('2 tools/list：11 个工具与 Python 清单逐字段一致（含 schema�
   assert.match(by.kb_read.description, /tid\/source\/lines\/chars/)
 
   assert.deepEqual(by.kb_write.inputSchema.required, ['target', 'content'])
-  assert.deepEqual(by.kb_write.inputSchema.properties.mode.enum, ['append', 'replace', 'create', 'node'])
+  assert.deepEqual(by.kb_write.inputSchema.properties.mode.enum, ['append', 'replace', 'create', 'node', 'def'])
+  assert.match(by.kb_write.description, /def（就地改一个 <tscl> 定义体；target 是定义 ID）/)
+  assert.match(by.kb_write.inputSchema.properties.content.description, /def 模式下是定义体本身/)
+  assert.match(by.kb_rename.description, /tscl:定义ID/)
+  assert.match(by.kb_rename.inputSchema.properties.new_name.description, /不 slugify、不换目录、不迁移前缀/)
   assert.equal(by.kb_write.inputSchema.properties.allow_hidden.type, 'boolean')
   assert.match(by.kb_write.description, /四道静默损坏拦截：CRLF 归一、标签成对、小写 \.md 路径、段写入幂等/)
 
@@ -642,6 +678,47 @@ test('8 kb_diag：ok / warning / error 三档、strict、format=json', async (t)
   assert.equal(errJson.result.isError, false)
   assert.equal(JSON.parse(txt(errJson)).exit_code, 2)
 
+  await s.close()
+  assertClean(s)
+})
+
+test('8b kb_diag：rules.json 的 advice.excludeDirs 与 layout.sentenceLine 经 MCP 生效', async (t) => {
+  const dir = makeTempDir()
+  t.after(() => rmrf(dir))
+  const kb = buildBareLibrary(dir)
+  const sharedLine = '重复出现在很多文件里的同一句正文。'
+  for (const folder of ['git-history', 'git-history-notes']) {
+    for (let i = 0; i < 10; i++) {
+      writeText(
+        path.join(kb, folder, `g${i}.md`),
+        `# ${folder} ${i}\n\n这是文件 ${i} 的一小段正文内容。\n${sharedLine}\n`
+      )
+    }
+  }
+  writeText(path.join(kb, 'doc', '01-wrapped.md'), '# 折行\n\n第一行还没写完\n第二行补完。\n')
+  const s = await open(t, dir)
+
+  const plain = await data(s, 'kb_diag')
+  assert.ok(plain.advice.some((a) => a.code === 'merge-fragments' && a.node === 'git-history'))
+  assert.ok(!plain.warnings.some((w) => /sentenceLine|rules-sentence-line/.test(w)))
+
+  writeText(
+    path.join(kb, 'rules.json'),
+    JSON.stringify({
+      advice: { excludeDirs: { 'merge-fragments': ['git-history/'] } },
+      layout: { sentenceLine: { doc: true } },
+    })
+  )
+  const ruled = await data(s, 'kb_diag')
+  assert.ok(!ruled.advice.some((a) => a.code === 'merge-fragments' && a.node === 'git-history'))
+  assert.ok(ruled.advice.some((a) => a.code === 'merge-fragments' && a.node === 'git-history-notes'))
+  assert.ok(ruled.advice.some((a) => a.code === 'extract-tscl'))
+  assert.ok(ruled.warnings.some((w) => /doc\/01-wrapped\.md 第 3 行/.test(w)))
+  assert.equal(ruled.exit_code, 0)
+
+  const strict = await s.callTool('kb_diag', { strict: true, format: 'json' })
+  assert.equal(strict.result.isError, false)
+  assert.equal(JSON.parse(txt(strict)).exit_code, 2)
   await s.close()
   assertClean(s)
 })
@@ -1144,6 +1221,122 @@ test('17 省略 kb 用工作区默认库（schema/冻结决策），空串与 0 
   const ok = await s.callTool('kb_read', { target: 'doc:00-overview' })
   assert.equal(ok.result.isError, false, txt(ok))
 
+  await s.close()
+  assertClean(s)
+})
+
+/* ── 18. kb_write mode=def ────────────────────────────────────────────── */
+
+test('18 kb_write mode=def：只换定义体，结构化回执带 kind/def/owner', async (t) => {
+  const dir = makeTempDir()
+  t.after(() => rmrf(dir))
+  const kb = buildFixture(dir)
+  initGit(kb)
+  const s = await open(t, dir)
+
+  const res = await s.callTool('kb_write', { target: 'kvpath', mode: 'def', content: 'data/kv-v2' })
+  assert.equal(res.result.isError, false, txt(res))
+  assert.match(txt(res), /已写入 doc\/01-build\.md（\d+ 字节，mode=def）/)
+  assert.match(txt(res), /定义: <tscl id="kvpath">/)
+  const body = readText(path.join(kb, 'doc/01-build.md'))
+  assert.ok(body.includes('<tscl id="kvpath">data/kv-v2</tscl>'), body)
+  assert.ok(body.includes('[[tscl="kvpath"]]'), '标签外的引用文字与其它行不动')
+  assert.match(headMsg(kb), /^autosnap: \d+ 处变更$/)
+
+  // format=json：结构化字段不能被包装层丢掉
+  const d = await data(s, 'kb_write', { target: 'kvpath', mode: 'def', content: 'data/kv-v3' })
+  assert.equal(d.kind, 'def')
+  assert.equal(d.def, 'kvpath')
+  assert.equal(d.owner, 'doc:01-build')
+  assert.equal(d.mode, 'def')
+  assert.equal(readText(path.join(kb, 'doc/01-build.md')).includes('data/kv-v3'), true)
+
+  // 没有这个定义 → 工具级错误，会话照常
+  const missing = await s.callTool('kb_write', { target: 'no:such', mode: 'def', content: 'x' })
+  assert.equal(missing.result.isError, true)
+  assert.match(txt(missing), /没有 <tscl id="no:such"> 这个定义/)
+
+  await s.close()
+  assertClean(s)
+})
+
+/* ── 19. kb_rename tscl: 定义改名 ─────────────────────────────────────── */
+
+test('19 kb_rename tscl: 定义改名：精确改定义与引用，dry_run 不动盘', async (t) => {
+  const dir = makeTempDir()
+  t.after(() => rmrf(dir))
+  const kb = buildFixture(dir)
+  initGit(kb)
+  const s = await open(t, dir)
+  const buildBefore = readText(path.join(kb, 'doc/01-build.md'))
+  const todoBefore = readText(path.join(kb, 'todo/README.md'))
+  const headBefore = head(kb)
+
+  // dry_run：报告 + 结构化字段，磁盘与 HEAD 都不动
+  const dry = await s.callTool('kb_rename', { target: 'tscl:kvpath', new_name: 'kv:path2', dry_run: true })
+  assert.equal(dry.result.isError, false, txt(dry))
+  assert.match(txt(dry), /（演练，未落盘）已重命名定义 <tscl id="kvpath"> → <tscl id="kv:path2">/)
+  const dryData = await data(s, 'kb_rename', { target: 'tscl:kvpath', new_name: 'kv:path2', dry_run: true })
+  assert.equal(dryData.kind, 'def')
+  assert.equal(dryData.from, 'kvpath')
+  assert.equal(dryData.to, 'kv:path2')
+  assert.equal(dryData.owner, 'doc:01-build')
+  assert.equal(dryData.owner_path, 'doc/01-build.md')
+  assert.equal(dryData.dry_run, true)
+  assert.equal(dryData.renamed, false)
+  assert.equal(readText(path.join(kb, 'doc/01-build.md')), buildBefore)
+  assert.equal(readText(path.join(kb, 'todo/README.md')), todoBefore)
+  assert.equal(head(kb), headBefore)
+
+  // 实写：定义 id 与两处 [[tscl=…]] 一起改
+  const res = await s.callTool('kb_rename', { target: 'tscl:kvpath', new_name: 'kv:path2' })
+  assert.equal(res.result.isError, false, txt(res))
+  assert.match(txt(res), /已重命名定义 <tscl id="kvpath"> → <tscl id="kv:path2">/)
+  assert.match(txt(res), /定义在 doc\/01-build\.md（doc:01-build）/)
+  const buildAfter = readText(path.join(kb, 'doc/01-build.md'))
+  assert.ok(buildAfter.includes('<tscl id="kv:path2">data/kv</tscl>'), buildAfter)
+  assert.ok(buildAfter.includes('[[tscl="kv:path2"]]'), buildAfter)
+  assert.ok(!buildAfter.includes('kvpath'))
+  assert.ok(readText(path.join(kb, 'todo/README.md')).includes('[[tscl="kv:path2"]]'))
+  assert.match(headMsg(kb), /^autosnap: \d+ 处变更$/)
+
+  // 拒绝：新旧相同
+  const same = await s.callTool('kb_rename', { target: 'tscl:kv:path2', new_name: 'kv:path2' })
+  assert.equal(same.result.isError, true)
+  assert.match(txt(same), /新旧定义 ID 相同/)
+
+  await s.close()
+  assertClean(s)
+})
+
+test('20 kb_rename tscl: 部分落盘：结构化标 partial、不快照、回执不谎报成功', async (t) => {
+  const dir = makeTempDir()
+  t.after(() => rmrf(dir))
+  const kb = buildFixture(dir)
+  initGit(kb)
+  const s = await open(t, dir)
+  const todoFile = path.join(kb, 'todo/README.md')
+  const todoBefore = readText(todoFile)
+  const headBefore = head(kb)
+
+  // 一次实写：定义标签落盘、引用文件写不进去 → 只能是 partial
+  fs.chmodSync(todoFile, 0o444) // 只读：引用文件必然写不进去
+  let partialData
+  try {
+    partialData = await data(s, 'kb_rename', { target: 'tscl:kvpath', new_name: 'kv:path9' })
+  } finally {
+    fs.chmodSync(todoFile, 0o666)
+  }
+  // 结构化字段必须在顶层：调用方不能把它读成全部成功
+  assert.equal(partialData.kind, 'def')
+  assert.equal(partialData.partial, true)
+  assert.equal(partialData.status, 'partial')
+  assert.equal(partialData.renamed, true)
+  assert.ok(partialData.skipped.some((x) => x.path === 'todo/README.md'), JSON.stringify(partialData.skipped))
+  assert.ok(partialData.rewritten.some((x) => x.def === true && x.path === 'doc/01-build.md'))
+  assert.equal(readText(todoFile), todoBefore)
+  // 部分落盘不快照：HEAD 还停在起始提交
+  assert.equal(head(kb), headBefore)
   await s.close()
   assertClean(s)
 })
