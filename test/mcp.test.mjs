@@ -44,7 +44,11 @@ const ALL_TOOLS = [
 
 // 刻意分歧：定义写入/改名能力与已审阅的 VCS 快照描述；其余字段仍与 Python 清单逐字比对。
 const DIFF_PATHS = {
-  kb_read: ['description'],
+  kb_read: [
+    'description',
+    'inputSchema.properties.target.description',
+    'inputSchema.properties.find.description',
+  ],
   kb_diag: ['description'],
   kb_backlinks: ['description'],
   kb_hide: ['description'],
@@ -256,9 +260,10 @@ test('2 tools/list：11 个工具与 Python 清单逐字段一致（含 schema�
   assert.doesNotMatch(by.kb_write.description, /mode=append/)
   assert.match(by.kb_write.inputSchema.properties.content.description, /def 模式下是定义体本身/)
   assert.match(by.kb_rename.description, /定义改名只改定义 id/)
-  assert.match(by.kb_rename.inputSchema.properties.new_name.description, /不 slugify、不换目录、不迁移前缀/)
+  assert.match(by.kb_rename.inputSchema.properties.new_name.description, /完整新定义 ID/)
+  assert.doesNotMatch(by.kb_rename.inputSchema.properties.new_name.description, /不 slugify/)
   assert.equal(by.kb_write.inputSchema.properties.allow_hidden.type, 'boolean')
-  assert.match(by.kb_write.description, /四道静默损坏拦截：CRLF 归一、标签成对、小写 \.md 路径、段写入幂等/)
+  assert.doesNotMatch(by.kb_write.description, /四道静默损坏拦截/)
 
   assert.equal(by.kb_hide.inputSchema.required, undefined)
   assert.deepEqual(Object.keys(by.kb_hide.inputSchema.properties).sort(), ['kb', 'target', 'unhide'])
