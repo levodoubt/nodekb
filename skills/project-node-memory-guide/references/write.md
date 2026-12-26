@@ -22,7 +22,7 @@ kb_write target=<tscl定义ID>           mode=def     content=...   # 只换 tsc
 
 - 写完**看返回值里的校验结果**：悬空引用、重复定义、`<node>` 没独占一行，都会当场报回来。
 - 改已有内容用 `append` / `node`，**不要 `replace` 整篇**（会丢掉别人刚写的段落）。
-- 新建文件前先 `kb_read mode=toc` 确认没有同主题的旧文件。
+- 新建文件前先 `kb_search profile=ranked` 确认没有同主题的旧文件。
 - 库是内嵌 git 仓库，**写入/改名成功后会自动快照**：commit message 形如 `autosnap: 3 处变更`，回执里有一行 `快照: autosnap: 3 处变更`。**写后自检有 error 或定义改名部分落盘时不再快照**，修好后的下一次写入会一并提交。看历史用 `kb_vcs_status`（默认最近 5 条，`count` 可调）。
 
 ## `mode=node` 的限制

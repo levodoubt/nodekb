@@ -44,12 +44,14 @@ const ALL_TOOLS = [
 
 // 刻意分歧：定义写入/改名能力与已审阅的 VCS 快照描述；其余字段仍与 Python 清单逐字比对。
 const DIFF_PATHS = {
+  kb_search: ['description','inputSchema.properties.profile','inputSchema.properties.scope'],
   kb_read: [
+    'inputSchema.properties.cursor','inputSchema.properties.mode.enum','inputSchema.properties.mode.description',
     'description',
     'inputSchema.properties.target.description',
     'inputSchema.properties.find.description',
   ],
-  kb_diag: ['description'],
+  kb_diag: ['description','inputSchema.properties.profile','inputSchema.properties.scope','inputSchema.properties.limit','inputSchema.properties.cursor','inputSchema.properties.include_hidden'],
   kb_backlinks: ['description'],
   kb_hide: ['description'],
   kb_init: ['description'],
@@ -246,7 +248,7 @@ test('2 tools/list：11 个工具与 Python 清单逐字段一致（含 schema�
 
   // 三个代表工具深比对（required / enum / 类型 / 关键描述）
   assert.deepEqual(by.kb_read.inputSchema.required, ['target'])
-  assert.deepEqual(by.kb_read.inputSchema.properties.mode.enum, ['subtree', 'node', 'toc', 'raw'])
+  assert.deepEqual(by.kb_read.inputSchema.properties.mode.enum, ['subtree', 'node', 'toc', 'raw', 'auto'])
   assert.deepEqual(by.kb_read.inputSchema.properties.format.enum, ['text', 'json'])
   for (const k of ['maxlen', 'offset', 'limit', 'depth']) {
     assert.equal(by.kb_read.inputSchema.properties[k].type, 'integer', `kb_read.${k}`)
@@ -590,6 +592,13 @@ test('7 kb_search：命中、类型过滤、分页、LIKE 兜底、隐藏开关'
 
   const hit = await s.callTool('kb_search', { query: '构建' })
   assert.equal(hit.result.isError, false)
+  const ranked = await data(s, 'kb_search', { query: '构建', profile: 'ranked', scope: 'doc:01-build' })
+  assert.ok(ranked.hits.length && ranked.hits.every(h=>h.ref.startsWith('doc:01-build')))
+  const compact = await data(s, 'kb_search', { query: '构建', profile: 'compact' })
+  assert.ok(compact.hits.length > 0 && compact.hits.length <= 3)
+  const auto = await data(s, 'kb_read', { target: compact.hits[0].ref, mode: 'auto' })
+  assert.equal(auto.mode, 'auto')
+  assert.ok(auto.view)
   const hitData = await data(s, 'kb_search', { query: '构建' })
   assert.ok(hitData.total >= 1)
   assert.ok(Array.isArray(hitData.hits))
@@ -649,6 +658,8 @@ test('8 kb_diag：ok / warning / error 三档、strict、format=json', async (t)
   assert.equal(okObj.status, 'ok')
   assert.ok(okObj.node_count > 0)
   assert.equal((await data(s, 'kb_diag')).kb, kb)
+  assert.match(txt(await s.callTool('kb_diag',{profile:'reading'})),/阅读成本/)
+  assert.equal((await data(s,'kb_diag',{profile:'reading'})).reading.thresholds.bodyChars,1500)
 
   // 未被引用的定义 → warning（exit_code 仍 0）
   const warnFile = await s.callTool('kb_write', {

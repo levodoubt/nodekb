@@ -1,7 +1,11 @@
 # 版本升级说明
 
-> 当前包与技能版本：1.7.1。
+> 当前包与技能版本：1.8.0。
 > 本页记录 Agent 使用方式与节点语义变化；正式发布状态、版本说明和历史公告以项目 GitHub Releases 为准。
+
+## 1.8.0 — 按需检索、阅读与结构预演
+
+新增 compact / ranked、auto 与续读、阅读诊断、可选写后提示及两端 CLI plan --reading。原调用默认行为不变。用法见 cli.md、diag.md、rules.md。
 
 ## 1.7.1 — 节点阅读成本与写入
 
@@ -20,7 +24,7 @@
 
 ### 结构规划与库内规则
 
-- 通用 nodekb 新增 `plan` 子命令：`nodekb plan <plan_file> [--json] [--kb <name|dir>] [--lib <dir>]`，只做 `split` / `move` 结构手术 dry-run，不写真实库，不提供 apply/execute；DSH 不暴露该命令。
+- 通用 nodekb 新增 `plan` 子命令：`nodekb plan <plan_file> [--json] [--kb <name|dir>] [--lib <dir>]`，只做 `split` / `move` 结构手术 dry-run，不写真实库，不提供 apply/execute；该批次 DSH 尚未暴露，后续已接入。
 - `rules.json` 新增 `advice.excludeDirs`，目前只支持按 `merge-fragments` 排除库根相对 POSIX 目录及其后代。
 - `rules.json` 新增 `layout.sentenceLine`，按顶层目录声明一句一行；违规产生 `rules-sentence-line` warning，不改文，`--strict` 时计入失败。
 

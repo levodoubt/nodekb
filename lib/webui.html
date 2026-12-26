@@ -734,7 +734,7 @@ async function doSearch(){
   const q = $('#search').value.trim();
   if (!q) return;
   try{
-    const data = await api('/api/search', {kb: KB, q, limit: 30});
+    const data = await api('/api/search', {kb: KB, q, profile: 'ranked', limit: 30});
     if (!data.count){
       openPanel('<div class="empty">无匹配：' + esc(q) + '</div>');
       return;

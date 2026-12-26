@@ -38,7 +38,7 @@
 
 - 逐条豁免：`diag_ignore.json` 的第四项 `advice`，形如 `{"advice":[{"code":"long-section","tid":"lesson:0"}]}`；`code` 与 `tid` 都是正则、**同时命中**才压掉（只写 `code` 会把同类建议全压掉，只写 `tid` 会压掉该节点的全部建议）。
 - **整条 warnings 豁免**（1.5.17）：`diag_ignore.json` 的第五项 `warnings` 是正则列表，匹配的是告警文案本身（如 `不可解析的 TID 文本`），一条命中就把那条告警从报告里拿掉。适合「库里大量手写示例、又不想挨条改」的场景；比 `tids` 粗，能不用就不用。
-- 声明式规则：`rules.json` 的 `advice.excludeDirs` 可按 advice code（目前只认 `merge-fragments`）排除库根相对 POSIX 目录及其后代；`layout.sentenceLine` 可按顶层目录声明「一句一行」，违规只报 `rules-sentence-line` warning，不改文，`--strict` 时同样失败。语义见 `references/rules.md`。
+- 声明式规则：`rules.json` 的 `advice.excludeDirs` 可按 advice code（含阅读专项代码）排除库根相对 POSIX 目录及其后代；`layout.sentenceLine` 可按顶层目录声明「一句一行」，违规只报 `rules-sentence-line` warning，不改文，`--strict` 时同样失败。语义见 `references/rules.md`。
 - CLI 与 MCP 使用同一套默认规则及 `diag_ignore.json`。
 
 `merge-fragments` 按**整篇**判（文件节点正文 + 它下面全部 `##` 段与 `<node>` 的总字数），不只数 H1 到第一个 `##` 之间那句导语——「一文件一章节、正文都在 `##` 下」是推荐布局，不该被判碎片。「同一句散在多处」只报最扎眼的 2 条。
@@ -73,3 +73,9 @@
 `悬空引用: doc:… → [[node="doc:示例"]]（目标不存在：要么 TID 写错了，要么这里只是举例——举例请用反引号包起来：\`[[node="doc:示例"]]\`）`
 
 文档里要**展示**引用写法时，把示例放进反引号（行内代码或围栏）——解析器不会把代码里的 `[[…]]` 当真引用。同一处不会再被「不可解析的 TID 文本」重复报一遍。
+
+## 阅读专项
+
+`kb_diag profile=reading` 统计展开正文、物理文件、渲染整支和入口。按文件归组，scope 用完整 TID，limit 1–20，默认 5。单文件 scope 可展开更多节点。续页保留参数加 cursor。默认跳过隐藏支，结构检查仍覆盖全库。与普通 longSection 分开配置。
+
+启用 onWrite 后，首次越线或已超限再增长至少 300 字符提示一行。JSON 仅触发时附 reading_delta。partial 表示超过 20 个文件，unavailable 表示提示不可用，写入状态仍查原回执。

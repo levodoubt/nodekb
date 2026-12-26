@@ -34,3 +34,11 @@
 - 批量改名计划收 `[{target,new_name}]`、`{"renames":[…]}` 或 `[["doc/a.md","b"]]`；逐条重读、中途失败即停，先 `--dry-run`。定义改名目标写 `tscl:<旧ID>`，新名为完整定义 ID。
 - 成功写入/改名/初始化按规则快照，读操作不 autosnap，写后 diag error 或定义改名部分落盘不快照；部分落盘返回诊断，CLI 退出码为 1。
 - `plan` 只做 dry-run：计划文件是算子数组或 `{"ops":[…]}`；算子为 `split {from,to,nodes,title?,pointer?}` 与 `move {node,to,after?,before?}`。成功退出码 0，计划被拒绝时为 2（`--json` 输出 `status:"rejected"` 与 `errors`）。不提供 apply/execute。
+
+## 按需阅读与拆分
+
+`search --profile ranked --scope doc` 限定子树。用 `read <ref> --auto`，按需加 --cursor。旧引擎使用 --limit 3 --snippet 100 与 read --find。
+
+`diag --profile reading [--scope TID] [--limit 5] [--cursor C] [--json]` 按文件筛查。
+
+`plan 计划.json --reading [--json]` 仅 dry-run。示例计划为 `[{"op":"split","from":"doc:a","nodes":["doc:a:2"],"to":"doc/b.md","pointer":true}]`。move 使用 node 和已有目标 to。检查最大正文、文件、子树、首屏和页数。目录页不含下钻。JSON 核对旧地址复用、定义迁移和反链，另查库外引用。冲突或新增错误退出 2。

@@ -1,6 +1,6 @@
 ---
 name: project-node-memory-guide
-version: 1.7.1
+version: 1.8.0
 description: 用 .nodekb/ + kb_* 工具沉淀项目长期知识（设计决策、踩坑、事实常量、待办、交接）时的写法规范——什么时候该写、文件怎么分、TID 怎么起、唯一事实用 tscl 怎么共享、先读什么再写什么。准备创建知识库时先读该技能。
 ---
 
@@ -22,18 +22,18 @@ description: 用 .nodekb/ + kb_* 工具沉淀项目长期知识（设计决策�
 
 ## 先读再写
 
+先查已有结论，片段够用就停止。只在浏览时读目录。
+
 ```
-kb_read mode=toc            # 结构 + 每节字符数，几百 token
-kb_read target=<TID>        # 按需读一支
-kb_search query=...         # toc 里找不到再搜
+kb_search query=关键词 profile=ranked
+kb_read target=<ref> mode=auto
+kb_read target=. mode=toc depth=1
 ```
 
-- **不要**一次把整库读进上下文；写之前先确认这个结论是不是已经写在别处了。
-- 节点太大就按行开窗：`kb_read target=<TID> mode=node offset=41 limit=60`、`kb_read target=<TID> find=关键词`（整串没中会按词退让）、`kb_search query=... lines=true`。超 `maxlen` 会截断并给续读坐标，不报错。
-- `kb_read mode=toc` 默认只展开两层（`depth` 可调，`0` = 只看本节点），大库的目录不再一次上千 token；有子节的节点报「整支 N 字符」，目录节点自身 0 字符，靠这个数判断值不值得进去。
-- 要按字段判断就传 `format: "json"`（`kb_list` / `kb_read` / `kb_search` / `kb_backlinks` / `kb_diag`）：给结构化结果，省得正则切片散文；`kb_diag` 在 json 模式下不抛异常，看 `exit_code`。
-- `kb_search` 是**词面**检索（中文 2-gram、英文切词）：搜关键词更有效。命中里 `tid` 是稳定句柄，`ref` 才是真正命中的节点，两者对不上按 `ref` 定位。片段里的 `[[tscl="x"]]` 已嵌成值。
-- 行号只是**同一次解析快照内的临时坐标**；写进文档的引用一律用 TID。
+- ranked 默认 3 条、每条 100 字。scope=<TID> 限定子树。compact 保留原排序，省略 profile 兼容旧版。按 ref 阅读，引用用稳定 tid。行号只在当前快照有效。
+- auto 续读保留参数加 cursor。整支用 mode=subtree。局部用 find=关键词 或 mode=node offset=41 limit=60。lines=true 显示命中行。format="json" 取结构，kb_diag 看 exit_code。
+- CLI 用 search --profile ranked、--scope 和 read --auto、--cursor。
+- rules.json 可配 `"search":{"aliases":{"打包":["pack"]},"roles":{"git-history/":"history"}}`。单向别名每词最多 8 个，展开一次。角色按文件或目录最长匹配，可选 history、navigation、doc、todo、lessons。
 
 ## 目录规划
 
@@ -52,7 +52,7 @@ kb_search query=...         # toc 里找不到再搜
 
 - **文件节点**：`doc/03-坑.md` → `doc:03-坑`。库根散文件（`README.md`）的 TID 没有前缀（`readme`），且它是文件节点：只能「路径 + replace」改整篇。
 - **显式节点**：`<node name="abi">` 的 `name` 就是 TID（**不要求含冒号**），可跨文件引用；开闭标签各占一行，单行 `<node name="x">正文</node>` 也合法。
-- **段节点**：`## 3.1 xxx` → `<文件TID>:3.1`。它是**位置型**的（插一节就漂），链接它只是 warning，别当长期锚点；它的父节点恒为文件节点。
+- **段节点**：`## 3.1 xxx` → `<文件TID>:3.1`。未编号段按位置编号，插节会漂移，链接它只是 warning，别当长期锚点；它的父节点恒为文件节点。
 - **属性缺省**：`title` = `name`；`type` = 目录名；`parent` = **文件节点**（同文件多个 `<node>` 是兄弟，不链式）。属性单双引号等价。
 - **读可以前缀兜底**（`target=doc:02` 命中 `doc:02-运行环境`），**写引用要写全**。
 - **代码区不解析**：围栏与行内代码里的 `[[…]]` / `<node>` / `<tscl>` 是示例，不解析、不计引用、不跟改名（``` ` 与 `~~~` 同等）。
@@ -62,6 +62,8 @@ kb_search query=...         # toc 里找不到再搜
 细节（大小写化、`###` 不建节点、嵌套、行内定义、宏体约束）：`references/syntax.md`。
 
 ## 写入（`kb_write`）
+
+按独立问题分节。大段说明用链接，短值用 tscl。rules.json 可选 `{"advice":{"reading":{"onWrite":true}}}`。首次超限或超限后再增至少 300 字符会提示。需要时用 `kb_diag profile=reading` 复核，拆分前用 CLI `plan 计划.json --reading` 只读预演。
 
 ```
 kb_write target=lessons/003-x.md  mode=create  content=...
