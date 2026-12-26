@@ -220,18 +220,18 @@ describe('WebUI', () => {
     assert.deepEqual(Object.keys(json), ['tid', 'lines'])
     assert.equal(json.tid, 'root')
     eqText(json.lines.join('\n'), [
-      '- root · .nodekb · 0 字符 · 整支 292 字符',
-      '  - readme · 测试知识库 · 50 字符',
-      '  - doc · doc · 0 字符 · 整支 179 字符',
-      '    - doc:01-a · 甲文 · 90 字符',
-      '    - doc:02-b · 乙文 · 0 字符 · 整支 57 字符',
+      '- root · .nodekb · 0 字符 · 整支 253 字符',
+      '  - readme · 测试知识库 · 46 字符（原文 50）',
+      '  - doc · doc · 0 字符 · 整支 169 字符',
+      '    - doc:01-a · 甲文 · 75 字符（原文 90）',
+      '    - doc:02-b · 乙文 · 0 字符 · 整支 64 字符',
       '      （2 个子节未展开：继续用 kb_read target=doc:02-b mode=toc）',
-      '    - doc:03-explicit · 显式节点文件 · 0 字符 · 整支 32 字符',
+      '    - doc:03-explicit · 显式节点文件 · 0 字符 · 整支 30 字符',
       '      （1 个子节未展开：继续用 kb_read target=doc:03-explicit mode=toc）',
-      '  - facts · facts · 0 字符 · 整支 30 字符',
-      '    - facts:consts · 常量 · 30 字符',
-      '  - 文档 · 文档 · 0 字符 · 整支 33 字符',
-      '    - 文档:说明 · 中文标题 · 33 字符',
+      '  - facts · facts · 0 字符 · 整支 9 字符',
+      '    - facts:consts · 常量 · 9 字符（原文 30）',
+      '  - 文档 · 文档 · 0 字符 · 整支 31 字符',
+      '    - 文档:说明 · 中文标题 · 31 字符（原文 33）',
     ].join('\n'), 'toc root')
   })
 
@@ -242,9 +242,9 @@ describe('WebUI', () => {
     const { json } = await api('toc', { tid: 'doc:02-b' })
     assert.equal(json.tid, 'doc:02-b')
     assert.deepEqual(json.lines, [
-      '- doc:02-b · 乙文 · 0 字符 · 整支 57 字符',
-      '  - doc:02-b:1 · 背景 · 28 字符',
-      '  - doc:02-b:2 · 细节 · 29 字符',
+      '- doc:02-b · 乙文 · 0 字符 · 整支 64 字符',
+      '  - doc:02-b:1 · 背景 · 26 字符（原文 28）',
+      '  - doc:02-b:2 · 细节 · 38 字符（原文 29）',
     ])
   })
 

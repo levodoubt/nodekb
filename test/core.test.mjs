@@ -1842,7 +1842,7 @@ describe('TestRenameBatch', () => {
 })
 
 describe('TestRulesAdviceLayout', () => {
-  const sharedLine = '重复出现在很多文件里的同一句正文。'
+  const sharedLine = '重复出现在很多文件里的同一句正文，长度超过三十个字符以验证重复提炼建议。'
 
   function fragFiles(dir, n, { h1 = true } = {}) {
     const out = {}

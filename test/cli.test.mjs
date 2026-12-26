@@ -413,7 +413,7 @@ describe('rules：advice.excludeDirs / layout.sentenceLine 经 CLI diag 生效',
     }
     for (const dir of ['git-history', 'git-history-notes']) {
       for (let i = 0; i < 10; i++) {
-        files[`${dir}/g${i}.md`] = `# ${dir} ${i}\n\n这是 ${dir} 的第 ${i} 个片段。\n重复出现在很多文件里的同一句正文。\n`
+        files[`${dir}/g${i}.md`] = `# ${dir} ${i}\n\n这是 ${dir} 的第 ${i} 个片段。\n重复出现在很多文件里的同一句正文，长度超过三十个字符以验证重复提炼建议。\n`
       }
     }
     plain = makeFixture({ files })

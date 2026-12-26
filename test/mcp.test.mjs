@@ -696,7 +696,7 @@ test('8b kb_diag：rules.json 的 advice.excludeDirs 与 layout.sentenceLine 经
   const dir = makeTempDir()
   t.after(() => rmrf(dir))
   const kb = buildBareLibrary(dir)
-  const sharedLine = '重复出现在很多文件里的同一句正文。'
+  const sharedLine = '重复出现在很多文件里的同一句正文，长度超过三十个字符以验证重复提炼建议。'
   for (const folder of ['git-history', 'git-history-notes']) {
     for (let i = 0; i < 10; i++) {
       writeText(
