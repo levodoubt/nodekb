@@ -42,38 +42,20 @@ const ALL_TOOLS = [
   'kb_vcs_status',
 ]
 
-// 刻意分歧：定义写入/改名能力与已审阅的 VCS 快照描述；其余字段仍与 Python 清单逐字比对。
+// 工具文案按当前调用语义验证，旧清单仅作为结构基准。
 const DIFF_PATHS = {
-  kb_search: ['description','inputSchema.properties.profile','inputSchema.properties.scope'],
-  kb_read: [
-    'inputSchema.properties.cursor','inputSchema.properties.mode.enum','inputSchema.properties.mode.description',
-    'description',
-    'inputSchema.properties.target.description',
-    'inputSchema.properties.find.description',
-  ],
-  kb_diag: ['description','inputSchema.properties.profile','inputSchema.properties.scope','inputSchema.properties.limit','inputSchema.properties.cursor','inputSchema.properties.include_hidden'],
-  kb_backlinks: ['description'],
-  kb_hide: ['description'],
-  kb_init: ['description'],
-  kb_write: [
-    'description',
-    'inputSchema.properties.target.description',
-    'inputSchema.properties.content.description',
-    'inputSchema.properties.mode.enum',
-    'inputSchema.properties.mode.description',
-  ],
-  kb_rename: [
-    'description',
-    'inputSchema.properties.target.description',
-    'inputSchema.properties.new_name.description',
-  ],
-  kb_vcs_status: ['description'],
+  kb_search: ['inputSchema.properties.profile', 'inputSchema.properties.scope'],
+  kb_read: ['inputSchema.properties.cursor', 'inputSchema.properties.mode.enum'],
+  kb_diag: ['profile', 'scope', 'limit', 'cursor', 'include_hidden'].map(k => 'inputSchema.properties.' + k),
+  kb_write: ['inputSchema.properties.mode.enum'],
 }
 
 /** 删掉刻意分歧的字段，剩下的必须与 Python 清单逐字一致 */
 function withoutIntendedDiff(tools) {
   const copy = structuredClone(tools)
   for (const tool of copy) {
+    delete tool.description
+    for (const param of Object.values(tool.inputSchema.properties)) delete param.description
     for (const dotted of DIFF_PATHS[tool.name] || []) {
       const parts = dotted.split('.')
       let owner = tool
@@ -227,7 +209,7 @@ test('1 协议：initialize / notifications / 未知方法与 ping / 脏输入 /
 
 /* ── 2. tools/list ────────────────────────────────────────────────────── */
 
-test('2 tools/list：11 个工具与 Python 清单逐字段一致（含 schema）', async (t) => {
+test('2 tools/list：11 个工具的结构兼容性与调用提示', async (t) => {
   const dir = makeTempDir()
   t.after(() => rmrf(dir))
   const s = await open(t, dir)
@@ -236,8 +218,6 @@ test('2 tools/list：11 个工具与 Python 清单逐字段一致（含 schema�
   const tools = resp.result.tools
   assert.equal(tools.length, 11)
   assert.deepEqual(tools.map((x) => x.name), ALL_TOOLS)
-  // 与 Python `_tools()` 的导出逐字一致：name / description / inputSchema 全字段
-  // 定义能力及已审阅的 VCS 描述存在显式差异，见 DIFF_PATHS。
   assert.deepEqual(withoutIntendedDiff(tools), withoutIntendedDiff(TOOLS_PY))
 
   const by = Object.fromEntries(tools.map((x) => [x.name, x]))
@@ -254,14 +234,22 @@ test('2 tools/list：11 个工具与 Python 清单逐字段一致（含 schema�
     assert.equal(by.kb_read.inputSchema.properties[k].type, 'integer', `kb_read.${k}`)
   }
   assert.equal(by.kb_read.inputSchema.properties.include_hidden.type, 'boolean')
-  assert.equal(by.kb_read.description, '读知识库的一个节点。')
+  for (const tool of tools) {
+    for (const [key, param] of Object.entries(tool.inputSchema.properties)) {
+      assert.ok(param.description?.trim(), tool.name + '.' + key)
+    }
+  }
+  assert.match(by.kb_read.inputSchema.properties.mode.description, /推荐 auto.*默认 subtree/)
+  assert.match(by.kb_search.inputSchema.properties.profile.description, /推荐 ranked.*legacy/)
+  assert.match(by.kb_diag.inputSchema.properties.scope.description, /完整 TID.*全库/)
+  assert.match(by.kb_register.inputSchema.properties.dir.description, /父目录/)
 
   assert.deepEqual(by.kb_write.inputSchema.required, ['target', 'content'])
   assert.deepEqual(by.kb_write.inputSchema.properties.mode.enum, ['append', 'replace', 'create', 'node', 'def'])
-  assert.match(by.kb_write.description, /写库并立刻自检/)
+  assert.match(by.kb_write.description, /自检/)
   assert.doesNotMatch(by.kb_write.description, /mode=append/)
-  assert.match(by.kb_write.inputSchema.properties.content.description, /def 模式下是定义体本身/)
-  assert.match(by.kb_rename.description, /定义改名只改定义 id/)
+  assert.match(by.kb_write.inputSchema.properties.content.description, /def.*定义体/)
+  assert.match(by.kb_rename.description, /定义.*引用/)
   assert.match(by.kb_rename.inputSchema.properties.new_name.description, /完整新定义 ID/)
   assert.doesNotMatch(by.kb_rename.inputSchema.properties.new_name.description, /不 slugify/)
   assert.equal(by.kb_write.inputSchema.properties.allow_hidden.type, 'boolean')

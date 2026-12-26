@@ -1,128 +1,71 @@
 ---
 name: project-node-memory-guide
-version: 1.8.0
-description: 用 .nodekb/ + kb_* 工具沉淀项目长期知识（设计决策、踩坑、事实常量、待办、交接）时的写法规范——什么时候该写、文件怎么分、TID 怎么起、唯一事实用 tscl 怎么共享、先读什么再写什么。准备创建知识库时先读该技能。
+version: 1.8.1
+description: 建立或维护 .nodekb 项目知识库时使用，指导查重、分篇、引用、写入和验收。普通查询直接用 kb_search、kb_read，遇到定位或续读问题再查本技能。
 ---
 
-# 写项目节点知识库（`.nodekb/`）
+# 项目知识库工作指南
 
-本文件是**高频使用内容**；完整规则在 `references/`（相对本技能目录），需要时再读。
+记录能让下次会话少走弯路的结论，例如设计取舍及理由、故障根因和修复办法、需跨文档共享的事实、尚待处理的事项。省略对话原文、临时输出和能直接从源码读出的清单。
 
-本技能面向通用 `nodekb`，只介绍 MCP、CLI 与知识库文件本身的规则。不同 Agent 的技能安装目录和 MCP 配置方式由各自产品文档决定。
+## 找到已有知识
 
-想知道「这版多了什么」：`references/changes.md`。
+库名不明时先用 `kb_list`。指定了 `kb` 就在后续调用中沿用，尤其是写入和诊断。已知节点直接读取，只有浏览时才从根目录展开。
 
-## 什么时候该写
-
-**值得写**：设计决策与理由、踩过的坑（症状 + 根因 + 对策）、事实常量（版本号、路径、阈值、接口字段）、待办与交接。
-
-**不该写**：一次性调试输出、能从代码直接读出的内容（函数签名、目录列表）、临时状态。
-
-判据是「下次换个人/换个会话，不知道这条会不会重做一遍错事」。不要把整段对话贴进 `doc/`（记结论，不记过程）；同一件事不要在 `doc/` 和 `lessons/` 各写一份——抽成 `<tscl>` 定义，两处引用。
-
-## 先读再写
-
-先查已有结论，片段够用就停止。只在浏览时读目录。
-
-```
-kb_search query=关键词 profile=ranked
-kb_read target=<ref> mode=auto
+```text
+kb_search query="打包失败" profile=ranked
+kb_read target=<命中的 ref> mode=auto
 kb_read target=. mode=toc depth=1
 ```
 
-- ranked 默认 3 条、每条 100 字。scope=<TID> 限定子树。compact 保留原排序，省略 profile 兼容旧版。按 ref 阅读，引用用稳定 tid。行号只在当前快照有效。
-- auto 续读保留参数加 cursor。整支用 mode=subtree。局部用 find=关键词 或 mode=node offset=41 limit=60。lines=true 显示命中行。format="json" 取结构，kb_diag 看 exit_code。
-- CLI 用 search --profile ranked、--scope 和 read --auto、--cursor。
-- rules.json 可配 `"search":{"aliases":{"打包":["pack"]},"roles":{"git-history/":"history"}}`。单向别名每词最多 8 个，展开一次。角色按文件或目录最长匹配，可选 history、navigation、doc、todo、lessons。
+片段足够回答就停。要修改内容，先读目标并确认范围。auto 返回目录时选择相关子节点，返回 cursor 时保持原参数续读。落库引用用 `kb_search format=json` 的稳定 `tid`，位置编号和行号会随编辑变化。
 
-## 目录规划
+## 建库和组织内容
 
-| 目录             | 放什么                           | 判据                           |
-| ---------------- | -------------------------------- | ------------------------------ |
-| `doc/`           | 主题文档：架构、模块、流程、配置 | 「是什么、怎么运转」           |
-| `lessons/`       | 踩坑记录                         | 「症状 → 根因 → 对策」三行齐全 |
-| `todo/`          | 未完成事项、阻塞、交接           | 有明确的下一步动作             |
-| `index/entry.md` | 总入口与落位约定                 | 只放导航，不放正文             |
+先确认目标位置没有现成库。用 `kb_init dir=.nodekb` 建库，dir 指向库目录本身。已有库可直接按路径访问，需要名字时再用 `kb_register`。登记传包含 .nodekb 的父目录，例如建库用 demo/.nodekb，登记用 demo。
 
-做完的事别留在 todo：定稿进 `doc/`，踩坑进 `lessons/`；**中途留档**（还要按 TID 找回的旧清单、旧交接）用「隐藏节点」（见下）。
+优先遵循库内 README、入口和 rules.json 的约定。新库可按以下方式组织。
 
-推荐做法，可自行增删。**一个主题一个文件**，单文件建议 1 KB - 4 KB；变大按子主题拆成 `##` 段或独立文件，过小就合并。
-
-## 节点、TID 与引用
-
-- **文件节点**：`doc/03-坑.md` → `doc:03-坑`。库根散文件（`README.md`）的 TID 没有前缀（`readme`），且它是文件节点：只能「路径 + replace」改整篇。
-- **显式节点**：`<node name="abi">` 的 `name` 就是 TID（**不要求含冒号**），可跨文件引用；开闭标签各占一行，单行 `<node name="x">正文</node>` 也合法。
-- **段节点**：`## 3.1 xxx` → `<文件TID>:3.1`。未编号段按位置编号，插节会漂移，链接它只是 warning，别当长期锚点；它的父节点恒为文件节点。
-- **属性缺省**：`title` = `name`；`type` = 目录名；`parent` = **文件节点**（同文件多个 `<node>` 是兄弟，不链式）。属性单双引号等价。
-- **读可以前缀兜底**（`target=doc:02` 命中 `doc:02-运行环境`），**写引用要写全**。
-- **代码区不解析**：围栏与行内代码里的 `[[…]]` / `<node>` / `<tscl>` 是示例，不解析、不计引用、不跟改名（``` ` 与 `~~~` 同等）。
-- **隐藏（归档）节点**：`<node name="x" hidden="true">`、段 `## 标题 {hidden}`、文件放进同目录 `.hidden/`（TID 不变）；父隐藏整支不陈列。默认不进目录/检索/图，**按 TID 直读永远可以**；`include_hidden=true` 才连目录看，写它要 `allow_hidden=true`；隐藏支里禁止定义 `tscl`（diag 报 error）。动手用 `kb_hide target=…`：它把正文搬进同目录 `.hidden/`（超 `limits.bytes` 才新建文档，原位置记 `.hidden/.archive.json`），`unhide=` 插回原处。**文件夹整棵搬**（`kb_hide` 传目录 TID 或路径 → `.hidden/<目录名>/`，TID 与引用不变，恢复可传原路径）。
-- 两种引用：`[[node="TID"]]` 出链接不复制正文；`[[tscl="fact:x"]]` 把定义体嵌进来（**同一 id 全库只能定义一次**，值用 `fact:` 前缀）。
-
-细节（大小写化、`###` 不建节点、嵌套、行内定义、宏体约束）：`references/syntax.md`。
-
-## 写入（`kb_write`）
-
-按独立问题分节。大段说明用链接，短值用 tscl。rules.json 可选 `{"advice":{"reading":{"onWrite":true}}}`。首次超限或超限后再增至少 300 字符会提示。需要时用 `kb_diag profile=reading` 复核，拆分前用 CLI `plan 计划.json --reading` 只读预演。
-
-```
-kb_write target=lessons/003-x.md  mode=create  content=...
-kb_write target=<节点TID>          mode=node    content=...
-kb_write target=doc/03-...md      mode=append  content=...
-kb_write target=<tscl定义ID>       mode=def     content=...
-```
-
-三条铁律：
-
-1. **写完看回执里的校验结果**（悬空引用、重复定义、标签形态都会当场报）。
-2. 改已有内容用 `append` / `node`，**不要 `replace` 整篇**；`mode=node` 的 `content` 不要带标题行；`mode=def` 的 `content` 只含定义体，不含 `<tscl>` 标签。
-3. 路径必须**小写 `.md`**；`content` 里不要写 `</node>`，标签要成对，未闭合会被拒。
-
-`target` 判定顺序：库里已有的 TID（含无冒号的）→ 库根文件名 → 像路径的字符串（补 `.md`）→ 否则报「没有名为 … 的文件或节点」。`mode=def` 时 target 直接按精确定义 ID 解析，不走这套推断。
-
-写入/改名成功后自动 git 快照（`autosnap: N 处变更`），**自检有 error 或定义改名部分落盘时不快照**；读操作不自动快照。
-
-细节（`mode=node` / `mode=def` 的限制、CRLF、行号、四道拦截、解析器兜底）：`references/write.md`。
-
-## 改名（`kb_rename`）
-
-- 文件改名时 `new_name` **只能是同目录文件名**（不能带 `/` 或 `..`）；跨目录搬先 `git mv` 再修引用。撞已有 TID 会拒。
-- 文件改名会重写 `[[…]]` 与 `<node>` 的 `tid=` / `name=` / `parent=`；改名后还有旧前缀就 `kb_diag` warning。**只改大小写也可以**（TID 本来就小写，只动文件系统）。
-- 定义改名用 `target="tscl:<旧定义ID>"`、`new_name="<完整新定义ID>"`：定义标签与真实 `[[tscl]]` 引用一起改，代码区示例不动；支持 dry-run。
-- 定义改名在写盘前统一预检，并发改动会整次拒绝且零写入；部分落盘会明确标 `partial`、返回写后诊断且不自动快照。
-- 先自检再快照；要一次改很多个文件或定义用 `nodekb rename --batch 计划.json`（先 `--dry-run`），别写脚本循环。
-
-## 诊断（`kb_diag`）
-
-| 档 | 含义 | 怎么处理 |
-| --- | --- | --- |
-| `errors` | 真损坏：悬空引用、重复 TID/定义、树环、未闭合 `<node>`/`<tscl>` | 必修 |
-| `warnings` | 疑似漂移：旧语法裸引用、位置型 TID 链接、孤儿节点、散文里不可解析的 TID 文本、TID 大小写不合规、违反本库 `rules.json` | 按需处理 |
-| `advice` | 没问题但可改进：碎片文件、缺入口/H1、段节点过长、示例被写成了定义 | 建议处理，不影响 exit_code |
-
-- `advice` 每条带 `fix`，一次最多 5 条，不会让 `kb_diag` 失败（CI 可以无视）。
-- 确属有意、又不想每次看见：`diag_ignore.json` 的 `advice` 按 `{code, tid}` 压掉单条，`warnings` 按整条文案正则压掉一条 warning（1.5.17）。
-- 阈值默认 `minFragNodes 10 / fragChars 500 / longSection 10000 / maxItems 5`；逐条豁免使用库内 `diag_ignore.json`。
-
-细节（豁免表与 TID 文本核对）：`references/diag.md`。
-
-## 建库与注册
-
-- 建库：`kb_init` 的 `dir` 是**库目录本身**（通常 `.nodekb`）；传上级目录会被拒。默认铺 `doc/`、`index/entry.md`、`lessons/`、`todo/`，只用几个就传 `parts: ["doc","index"]`（`README.md` 与 `diag_ignore.json` 总是铺）。
-- 找不到库先 `kb_list`（会写明来源与库路径）；已有库用 `kb_register dir=<库目录> name=<名字>` 登记进项目。注册表顺序见 `references/cli.md`。
-
-## 命令行与库规矩
-
-- 在源码目录直接运行 `node bin/nodekb.mjs …`；完整选项以当前项目 README、实际 `--help` 与 `references/cli.md` 为准。**不要**再自己写包装脚本。
-- 想声明「本库必须这么写」（按目录的引用风格、文件体积上限、advice 排除目录、一句一行），写 `.nodekb/rules.json`。没有该文件时行为不变。详见 `references/rules.md`。
-
-## 明细索引
-
-| 需要时读 | 内容 |
+| 位置 | 内容 |
 | --- | --- |
-| `references/syntax.md` | TID 全规则、属性缺省、两种引用、行内定义、代码区、渲染上限 |
-| `references/write.md` | `kb_write` 全部限制、`target` 判定、校验两层、四道拦截 |
-| `references/diag.md` | 三档细节、advice 阈值与判据、豁免表（五组）、TID 文本核对 |
-| `references/cli.md` | `nodekb` 命令表、`--json`、退出码、批量改名计划文件 |
-| `references/rules.md` | `rules.json` 各键（refStyle / limits / advice / layout）的语义与现成配置 |
-| `references/changes.md` | 版本升级说明：新版本更新了什么 |
+| `index/entry.md` | 导航和落位约定 |
+| `doc/` | 架构、决策、流程和配置 |
+| `lessons/` | 症状、根因、对策与验证 |
+| `todo/` | 阻塞、交接和明确的下一步 |
+
+一个主题一个文件，按可独立回答的问题分节。已有同主题文档就更新原文。待办完成后移出 todo，结论只保留一份，其他地方链接过去。
+
+## 建立稳定引用
+
+- 文件 `doc/api.md` 的 TID 是 `doc:api`。编号标题 `## 2 限流` 对应 `doc:api:2`。无编号段会随插节漂移，长期引用可给段编号或用显式节点 `<node name="rate-limit">…</node>`。
+- 链接用 `[[node="doc:api"]]`，写完整 TID。需要在多处展示同一短值时，只定义一次 `<tscl id="fact:timeout">30s</tscl>`，用 `[[tscl="fact:timeout"]]` 嵌入。归档支内不能定义 tscl。
+
+## 选择最小写入范围
+
+| 意图 | kb_write 参数 | content |
+| --- | --- | --- |
+| 新建文件 | `target=doc/api.md mode=create` | 完整 Markdown，已有文件会拒绝 |
+| 补充独立内容 | `target=doc/api.md mode=append` | 新增部分 |
+| 修改段或显式节点 | `target=doc:api:2 mode=node` | 仅正文，保留原标题 |
+| 修改共享值 | `target=fact:timeout mode=def` | 仅定义体，不带标签 |
+
+路径使用小写 `.md` 扩展名。文件 TID 不能用于局部写入。段内含更深标题或嵌套标签时先查写入限制。确需 `mode=replace` 时先读取最新源文件，按路径提交完整内容，避免用渲染结果覆盖原始标签和引用。
+
+## 维护与验收
+
+- 改名先用 `kb_backlinks` 查影响，再用 `kb_rename dry_run=true` 预览。文件只可同目录改名。定义改名用 `target=tscl:fact:timeout` 和完整新 ID。批量操作见 CLI。
+- 还要按 TID 找回的旧内容用 `kb_hide target=…` 归档，恢复用 `unhide=…`。未编号段归档后检查回执中的新 TID。
+- 先看写入回执。发现 errors 时检查已落盘内容并修复，避免盲目重试追加。warnings 逐项判断，advice 按需采纳。用 `kb_vcs_status` 核对快照和未提交变更。
+- 直接编辑文件、批量操作结束、需要完整报告或库规要求时跑 `kb_diag`。单次写入自检正常且无额外验收要求时无需重复检查。评估阅读成本用 `kb_diag profile=reading`，拆分前可用 CLI `plan 计划.json --reading` 只读预演。
+
+## 按需查阅
+
+以下路径相对本技能目录，只读与当前任务有关的文件。
+
+- `references/read.md` 检索范围、阅读模式、行号、翻页与续读
+- `references/write.md` 写入被拒、段标题、定义体、改名及部分落盘
+- `references/syntax.md` TID、引用、代码示例和归档规则
+- `references/diag.md` 诊断分级、阅读成本与豁免
+- `references/rules.md` 库规则、搜索别名和写后提示
+- `references/cli.md` 命令行、批量改名和拆分预演
+- `references/changes.md` 版本变化

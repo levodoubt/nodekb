@@ -1,6 +1,6 @@
 {
   "name": "nodekb",
-  "version": "1.8.0",
+  "version": "1.8.1",
   "description": "Markdown knowledge base for AI agents: stable TIDs, transclusion projection, structure self-check. MCP server, CLI and read-only WebUI on Node.js built-ins.",
   "type": "module",
   "bin": {
