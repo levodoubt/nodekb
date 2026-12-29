@@ -1,6 +1,6 @@
 ---
 name: project-node-memory-guide
-version: 1.8.1
+version: 1.8.3
 description: 建立或维护 .nodekb 项目知识库时使用，指导查重、分篇、引用、写入和验收。普通查询直接用 kb_search、kb_read，遇到定位或续读问题再查本技能。
 ---
 

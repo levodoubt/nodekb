@@ -97,6 +97,9 @@ test('auto navigation, projection cursor and stale cursor handling', t => {
   } while (cursor)
   assert.equal(joined, body)
   assert.equal(read('a:2', { cursor: read('a:1').cursor }).code, 2)
+  const tail = read('a:2')
+  assert.equal('cursor' in tail, false)
+  assert.deepEqual(tail, JSON.parse(JSON.stringify(tail)))
 })
 
 import { loadRules } from '../lib/engine/rules.js'
@@ -158,7 +161,10 @@ test('reading audit: thresholds, file detail, ignores, cursor and hidden', t => 
   assert.throws(()=>audit({scope:'missing'}))
   assert.throws(()=>audit({limit:0}))
   const detail = audit({scope:'a'})
-  assert.equal(audit({scope:'a',cursor:detail.cursor}).items[0].nodes.length,2)
+  const detailLast = audit({scope:'a',cursor:detail.cursor})
+  assert.equal(detailLast.items[0].nodes.length,2)
+  assert.equal('cursor' in detailLast, false)
+  assert.deepEqual(detailLast, JSON.parse(JSON.stringify(detailLast)))
   write('diag_ignore.json',JSON.stringify({advice:[{code:'^long-body$',tid:'^b$'}]}))
   assert.equal(audit().counts.ignored,1)
   assert.throws(()=>audit({cursor:first.cursor}))
